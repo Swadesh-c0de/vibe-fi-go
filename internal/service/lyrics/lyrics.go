@@ -1,18 +1,22 @@
 package lyrics
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"vibe-fi/internal/config"
-	"vibe-fi/internal/utils/net"
+	"vibe-fi/internal/utils/atomicfile"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -52,15 +56,12 @@ func NewLyricsManager() *LyricsManager {
 	}
 }
 
-var (
-	cacheKeyRegex  = regexp.MustCompile(`[^a-z0-9_-]+`)
-	timestampRegex = regexp.MustCompile(`^\[(\d{2}):(\d{2}(?:\.\d+)?)\](.*)$`)
-)
+var timestampRegex = regexp.MustCompile(`^\[(\d+):(\d{2}(?:[.:]\d+)?)\]`)
 
 func (m *LyricsManager) cacheKey(artist, title string) string {
-	combined := fmt.Sprintf("%s_%s", strings.ToLower(artist), strings.ToLower(title))
-	key := cacheKeyRegex.ReplaceAllString(combined, "+")
-	return filepath.Join(m.cacheDir, key+".json")
+	parts := [2]string{strings.ToLower(strings.TrimSpace(artist)), strings.ToLower(strings.TrimSpace(title))}
+	key, _ := json.Marshal(parts)
+	return filepath.Join(m.cacheDir, fmt.Sprintf("%x.json", sha256.Sum256(key)))
 }
 
 // GetCachedLyrics looks up lyrics in the local disk cache.
@@ -68,6 +69,11 @@ func (m *LyricsManager) GetCachedLyrics(artist, title string) (LyricsData, bool)
 	var data LyricsData
 	cacheFile := m.cacheKey(artist, title)
 	f, err := os.Open(cacheFile)
+	if os.IsNotExist(err) {
+		if legacy := m.legacyCachePath(artist, title); legacy != "" {
+			f, err = os.Open(legacy)
+		}
+	}
 	if err != nil {
 		return data, false
 	}
@@ -79,38 +85,48 @@ func (m *LyricsManager) GetCachedLyrics(artist, title string) (LyricsData, bool)
 	return data, false
 }
 
-func (m *LyricsManager) saveToCache(artist, title string, data LyricsData) {
-	cacheFile := m.cacheKey(artist, title)
-	f, err := os.Create(cacheFile)
-	if err != nil {
-		return
+// Legacy filenames are safe to reuse when neither field could have been
+// collapsed by the old sanitizer or confused with the field separator.
+func (m *LyricsManager) legacyCachePath(artist, title string) string {
+	artist, title = strings.ToLower(artist), strings.ToLower(title)
+	unsafe := func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-')
 	}
-	defer f.Close()
-	_ = json.NewEncoder(f).Encode(data)
+	if strings.ContainsFunc(artist, unsafe) || strings.ContainsFunc(title, unsafe) {
+		return ""
+	}
+	return filepath.Join(m.cacheDir, artist+"_"+title+".json")
+}
+
+func (m *LyricsManager) saveToCache(artist, title string, data LyricsData) {
+	_ = atomicfile.Write(m.cacheKey(artist, title), 0600, func(w io.Writer) error {
+		return json.NewEncoder(w).Encode(data)
+	})
 }
 
 // ParseSyncedLyrics parses raw LRC formatted string into LyricLine slice.
 func ParseSyncedLyrics(lrc string) []LyricLine {
 	var lines []LyricLine
-	scanner := strings.Split(lrc, "\n")
-
-	for _, rawLine := range scanner {
-		rawLine = strings.TrimSpace(rawLine)
-		if rawLine == "" {
-			continue
+	for _, rawLine := range strings.Split(strings.TrimPrefix(lrc, "\uFEFF"), "\n") {
+		text := strings.TrimSpace(rawLine)
+		var stamps []float64
+		for {
+			match := timestampRegex.FindStringSubmatch(text)
+			if match == nil {
+				break
+			}
+			minutes, minuteErr := strconv.Atoi(match[1])
+			seconds, secondErr := strconv.ParseFloat(strings.Replace(match[2], ":", ".", 1), 64)
+			if minuteErr == nil && secondErr == nil && seconds < 60 {
+				stamps = append(stamps, float64(minutes)*60+seconds)
+			}
+			text = text[len(match[0]):]
 		}
-		matches := timestampRegex.FindStringSubmatch(rawLine)
-		if len(matches) == 4 {
-			mins, _ := strconv.Atoi(matches[1])
-			secs, _ := strconv.ParseFloat(matches[2], 64)
-			text := strings.TrimSpace(matches[3])
-
-			lines = append(lines, LyricLine{
-				Timestamp: float64(mins)*60.0 + secs,
-				Text:      text,
-			})
+		for _, timestamp := range stamps {
+			lines = append(lines, LyricLine{Timestamp: timestamp, Text: strings.TrimSpace(text)})
 		}
 	}
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].Timestamp < lines[j].Timestamp })
 
 	return lines
 }
@@ -180,13 +196,6 @@ func (m *LyricsManager) FetchLyricsWithFile(filePath, artist, title string, dura
 		return cached, nil
 	}
 
-	if !net.IsOnline() {
-		if hasCached && (cached.PlainLyrics != "" || cached.HasSynced) {
-			return cached, nil
-		}
-		return LyricsData{PlainLyrics: "Network unavailable: lyrics offline."}, fmt.Errorf("offline")
-	}
-
 	// 3. Try exact match /api/get
 	data, err := m.fetchExact(artist, title, duration)
 	if err == nil && data.HasSynced {
@@ -220,8 +229,10 @@ func (m *LyricsManager) FetchLyricsWithFile(filePath, artist, title string, dura
 		return cached, nil
 	}
 
-	notFound := LyricsData{PlainLyrics: "Lyrics not found"}
-	return notFound, nil
+	if err != nil && searchErr != nil {
+		return LyricsData{}, errors.Join(err, searchErr)
+	}
+	return LyricsData{}, nil
 }
 
 func (m *LyricsManager) fetchExact(artist, title string, duration float64) (LyricsData, error) {

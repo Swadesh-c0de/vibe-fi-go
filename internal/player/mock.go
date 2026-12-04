@@ -30,6 +30,10 @@ func NewMockPlayer() *MockPlayer {
 }
 
 func (m *MockPlayer) Load(path string, mode string) error {
+	return m.LoadAt(path, mode, 0)
+}
+
+func (m *MockPlayer) LoadAt(path string, mode string, position float64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.path = path
@@ -37,7 +41,7 @@ func (m *MockPlayer) Load(path string, mode string) error {
 	m.playing = true
 	m.paused = false
 	m.loading = false
-	m.pos = 0
+	m.pos = position
 	m.dur = 180.0
 	m.trackFinished = false
 	m.playbackError = false

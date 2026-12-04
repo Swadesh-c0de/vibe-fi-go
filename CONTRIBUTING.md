@@ -50,6 +50,7 @@ make build
 make run
 
 # Run code verification
+make test
 go vet ./...
 
 # Clean build artifacts
@@ -116,6 +117,7 @@ internal/
 1. **Keep Pull Requests Focused**: A PR should address one specific feature or bug fix. Avoid mixing unrelated refactors into feature PRs.
 2. **Verify Before Pushing**:
    ```bash
+   make test
    go vet ./...
    make build
    ```

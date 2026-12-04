@@ -24,10 +24,16 @@ jobs:
         target:
           - os: linux
             arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
           - os: darwin
             arch: arm64
-            runner: macos-latest
+            runner: macos-15
 
     steps:
       - name: Checkout code
@@ -36,7 +42,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: false
 
       - name: Install dependencies (Linux)
@@ -56,10 +62,16 @@ jobs:
             echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
           fi
 
-      - name: Build binary
+      - name: Build and verify binary
+        env:
+          TARGET_OS: ${{ matrix.target.os }}
+          TARGET_ARCH: ${{ matrix.target.arch }}
         run: |
+          test "$(go env GOOS)" = "$TARGET_OS"
+          test "$(go env GOARCH)" = "$TARGET_ARCH"
           mkdir -p build
           go build -ldflags="-s -w" -o build/vibe ./cmd/vibe
+          ./build/vibe --version
 
       - name: Package archive
         run: |
@@ -95,11 +107,12 @@ jobs:
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
         run: |
-          TAG_NAME="${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
-          if [ -z "$TAG_NAME" ]; then
-            TAG_NAME="v2.0.0"
-          fi
+          case "$TAG_NAME" in
+            v[0-9]*) git check-ref-format "refs/tags/$TAG_NAME" ;;
+            *) echo "Invalid release tag: $TAG_NAME" >&2; exit 1 ;;
+          esac
           echo "Publishing release for tag: $TAG_NAME"
           if gh release view "$TAG_NAME" > /dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber

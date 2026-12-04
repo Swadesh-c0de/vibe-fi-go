@@ -1,6 +1,7 @@
 package bottle
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"time"
 	"vibe-fi/internal/config"
+	"vibe-fi/internal/utils/atomicfile"
 )
 
 // FindExecutable searches for an executable in bottle/bin first, then in PATH.
@@ -34,54 +37,81 @@ func FindExecutable(name string) string {
 	return ""
 }
 
-// EnsureBottledYtdlp checks if yt-dlp is installed; if not, downloads the standalone release to ~/.vibe-fi/bottle/bin/yt-dlp.
-func EnsureBottledYtdlp() error {
-	if p := FindExecutable("yt-dlp"); p != "" {
-		return nil
+var (
+	downloadGate   = make(chan struct{}, 1)
+	downloadClient = &http.Client{Timeout: 30 * time.Second}
+)
+
+// YtdlpPath is the destination for the bundled helper.
+func YtdlpPath() string {
+	name := "yt-dlp"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(config.GetBottleBinDir(), name)
+}
+
+// EnsureYtdlp returns an existing helper or installs it on demand.
+func EnsureYtdlp(ctx context.Context) (string, error) {
+	if path := FindExecutable("yt-dlp"); path != "" {
+		return path, nil
+	}
+	select {
+	case downloadGate <- struct{}{}:
+		defer func() { <-downloadGate }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if path := FindExecutable("yt-dlp"); path != "" {
+		return path, nil
 	}
 
-	binDir := config.GetBottleBinDir()
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		return err
+	target := YtdlpPath()
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return "", err
 	}
 
-	exeName := "yt-dlp"
-	var downloadURL string
+	var asset string
 	switch runtime.GOOS {
 	case "darwin":
-		downloadURL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+		asset = "yt-dlp_macos"
 	case "windows":
-		exeName = "yt-dlp.exe"
-		downloadURL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+		asset = "yt-dlp.exe"
 	default:
+		asset = "yt-dlp_linux"
 		if runtime.GOARCH == "arm64" {
-			downloadURL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
-		} else {
-			downloadURL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+			asset += "_aarch64"
 		}
 	}
+	url := "https://github.com/yt-dlp/yt-dlp/releases/latest/download/" + asset
+	if err := download(ctx, downloadClient, url, target); err != nil {
+		return "", fmt.Errorf("could not install yt-dlp: %w", err)
+	}
+	return target, nil
+}
 
-	target := filepath.Join(binDir, exeName)
-
-	resp, err := http.Get(downloadURL)
+func download(ctx context.Context, client *http.Client, url, target string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("failed to download yt-dlp: %w", err)
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bad status downloading yt-dlp: %s", resp.Status)
+		return fmt.Errorf("download returned HTTP %d", resp.StatusCode)
 	}
 
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		return err
-	}
-
-	return nil
+	return atomicfile.Write(target, 0755, func(w io.Writer) error {
+		size, err := io.Copy(w, resp.Body)
+		if err != nil {
+			return err
+		}
+		if size == 0 || (resp.ContentLength >= 0 && size != resp.ContentLength) {
+			return fmt.Errorf("incomplete yt-dlp download")
+		}
+		return nil
+	})
 }

@@ -76,6 +76,20 @@ static inline int mpv_cmd_loadfile(mpv_handle* mpv, const char* path, const char
     return mpv_command(mpv, cmd);
 }
 
+static inline int mpv_cmd_loadfile_at(mpv_handle* mpv, char* path, char* mode, char* options) {
+    // Give the per-file options by name because their position varies across mpv releases.
+    char *keys[] = {"name", "url", "flags", "options"};
+    mpv_node values[] = {
+        {.format = MPV_FORMAT_STRING, .u.string = "loadfile"},
+        {.format = MPV_FORMAT_STRING, .u.string = path},
+        {.format = MPV_FORMAT_STRING, .u.string = mode},
+        {.format = MPV_FORMAT_STRING, .u.string = options},
+    };
+    mpv_node_list args = {.num = 4, .keys = keys, .values = values};
+    mpv_node command = {.format = MPV_FORMAT_NODE_MAP, .u.list = &args};
+    return mpv_command_node(mpv, &command, NULL);
+}
+
 static inline int mpv_cmd_seek(mpv_handle* mpv, const char* sec_str) {
     const char* cmd[] = {"seek", sec_str, "relative", NULL};
     return mpv_command(mpv, cmd);
@@ -176,9 +190,11 @@ func NewMPVPlayer() (*MPVPlayer, error) {
 
 	// Locate yt-dlp & configure anti-bot extractor options
 	p.setOption("ytdl-raw-options", "extractor-args=youtube:player_client=android")
-	if ytdlPath := bottle.FindExecutable("yt-dlp"); ytdlPath != "" {
-		p.setOption("script-opts", "ytdl_hook-ytdl_path="+ytdlPath)
+	ytdlPath := bottle.FindExecutable("yt-dlp")
+	if ytdlPath == "" {
+		ytdlPath = bottle.YtdlpPath()
 	}
+	p.setOption("script-opts", "ytdl_hook-ytdl_path="+ytdlPath)
 
 	// Attach real-time audio statistics filter
 	p.setOption("af", "@astats:lavfi=[astats=metadata=1:reset=1:length=0.04]")
@@ -205,6 +221,11 @@ func (p *MPVPlayer) setOption(key, val string) {
 }
 
 func (p *MPVPlayer) Load(path string, mode string) error {
+	return p.LoadAt(path, mode, 0)
+}
+
+// LoadAt loads a track at the requested position in seconds.
+func (p *MPVPlayer) LoadAt(path string, mode string, position float64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -224,7 +245,14 @@ func (p *MPVPlayer) Load(path string, mode string) error {
 	defer C.free(unsafe.Pointer(cPath))
 	defer C.free(unsafe.Pointer(cMode))
 
-	ret := C.mpv_cmd_loadfile(p.mpv, cPath, cMode)
+	var ret C.int
+	if position > 0 {
+		options := C.CString(fmt.Sprintf("start=%.2f", position))
+		defer C.free(unsafe.Pointer(options))
+		ret = C.mpv_cmd_loadfile_at(p.mpv, cPath, cMode, options)
+	} else {
+		ret = C.mpv_cmd_loadfile(p.mpv, cPath, cMode)
+	}
 	if ret < 0 {
 		return fmt.Errorf("mpv loadfile error: %s", C.GoString(C.mpv_error_string(ret)))
 	}

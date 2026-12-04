@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
@@ -167,4 +168,10 @@ func Truncate(s string, maxW int, tail string) string {
 		return s
 	}
 	return ansi.Truncate(s, maxW, tail)
+}
+
+// TrimLastRune removes the final UTF-8 code point.
+func TrimLastRune(text string) string {
+	_, size := utf8.DecodeLastRuneInString(text)
+	return text[:len(text)-size]
 }

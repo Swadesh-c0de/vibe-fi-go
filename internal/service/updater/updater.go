@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 	"vibe-fi/internal/config"
-	"vibe-fi/internal/utils/net"
 )
 
 type githubRelease struct {
@@ -21,10 +20,6 @@ func CheckUpdate() (string, error) {
 	// Rate limit check: only query GitHub once every 24 hours
 	if state.LastUpdateCheck > 0 && (now-state.LastUpdateCheck) < 86400 {
 		return state.AvailableUpdate, nil
-	}
-
-	if !net.IsOnline() {
-		return "", fmt.Errorf("offline")
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -49,15 +44,13 @@ func CheckUpdate() (string, error) {
 		return "", err
 	}
 
-	state.LastUpdateCheck = now
 	latestTag := rel.TagName
-	if latestTag != "" && latestTag != "v"+config.Version && latestTag != config.Version {
-		state.AvailableUpdate = latestTag
-		_ = config.SaveState(state)
-		return latestTag, nil
+	if latestTag == "v"+config.Version || latestTag == config.Version {
+		latestTag = ""
 	}
-
-	state.AvailableUpdate = ""
-	_ = config.SaveState(state)
-	return "", nil
+	_ = config.UpdateState(func(state *config.SessionState) {
+		state.LastUpdateCheck = now
+		state.AvailableUpdate = latestTag
+	})
+	return latestTag, nil
 }

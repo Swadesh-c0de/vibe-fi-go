@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"vibe-fi/internal/eventbus"
@@ -10,29 +11,24 @@ import (
 	"vibe-fi/internal/tui/components"
 	"vibe-fi/internal/tui/theme"
 	"vibe-fi/internal/tui/views"
-	"vibe-fi/internal/utils/net"
 	"vibe-fi/internal/utils/stringutil"
 )
 
 // StartTrackPlayback loads and plays a track, publishing domain events and requesting lyrics.
 func (m *AppModel) StartTrackPlayback(title, url, duration, artistHint string) tea.Cmd {
+	m.cancelRequest()
+	return m.withStreamHelper(url, func() tea.Cmd { return m.startTrack(title, url, duration, artistHint) })
+}
+
+func (m *AppModel) startTrack(title, url, duration, artistHint string) tea.Cmd {
+	if err := m.loadTrack(title, url, 0); err != nil {
+		return m.ShowStatus("Playback failed: " + err.Error())
+	}
+	m.sessionTrackLoaded = true
 	m.LastPlayedPath = url
 	m.LyricsScrollOffset = 0
 	m.LyricsAutoScroll = true
 	m.CurrentLyricsTitle = title
-
-	loadURL := url
-	if stringutil.IsURL(url) {
-		if cached, ok := search.DefaultStreamCache.Get(url); ok && cached.StreamURL != "" {
-			loadURL = cached.StreamURL
-		}
-	}
-
-	_ = m.Player.Load(loadURL, "replace")
-	if title != "" {
-		_ = m.Player.SetProperty("force-media-title", title)
-	}
-	_ = m.Player.Play()
 
 	m.prefetchUpcomingTracks()
 
@@ -53,6 +49,42 @@ func (m *AppModel) StartTrackPlayback(title, url, duration, artistHint string) t
 
 	m.saveCurrentState()
 	return m.fetchLyricsCmd(title, url, durSec, artistHint)
+}
+
+type cachedPlayback struct {
+	title, source, stream string
+	position              float64
+}
+
+func (m *AppModel) loadTrack(title, source string, position float64) error {
+	m.cachedPlayback = nil
+	if cached, ok := search.DefaultStreamCache.Get(source); ok && cached.StreamURL != source {
+		if err := m.playPath(title, cached.StreamURL, position); err == nil {
+			m.cachedPlayback = &cachedPlayback{title: title, source: source, stream: cached.StreamURL, position: position}
+			return nil
+		}
+		search.DefaultStreamCache.Invalidate(source, cached.StreamURL)
+	}
+	return m.playPath(title, source, position)
+}
+
+func (m *AppModel) playPath(title, path string, position float64) error {
+	if err := m.Player.LoadAt(path, "replace", position); err != nil {
+		return err
+	}
+	m.renderPlayer.metadataUntil = time.Time{}
+	_ = m.Player.SetProperty("force-media-title", title)
+	return m.Player.Play()
+}
+
+func (m *AppModel) retryCachedPlayback() bool {
+	attempt := m.cachedPlayback
+	if attempt == nil {
+		return false
+	}
+	m.cachedPlayback = nil
+	search.DefaultStreamCache.Invalidate(attempt.source, attempt.stream)
+	return m.playPath(attempt.title, attempt.source, attempt.position) == nil
 }
 
 func (m *AppModel) fetchLyricsCmd(title, filePath string, duration float64, artistHint string) tea.Cmd {
@@ -82,38 +114,6 @@ func (m *AppModel) fetchLyricsCmd(title, filePath string, duration float64, arti
 	}
 }
 
-func (m *AppModel) searchYoutubeCmd(query string) tea.Cmd {
-	return func() tea.Msg {
-		results, err := search.SearchYouTube(query, 10)
-		return SearchResultsMsg{
-			Query:   query,
-			Results: results,
-			Err:     err,
-		}
-	}
-}
-
-func (m *AppModel) resolveStreamCmd(url string) tea.Cmd {
-	return func() tea.Msg {
-		if info, ok := search.DefaultStreamCache.Get(url); ok {
-			return StreamResolvedMsg{
-				URL:  url,
-				Info: info,
-				Err:  nil,
-			}
-		}
-		info, err := search.ResolveStreamInfo(url)
-		if err == nil && info.StreamURL != "" {
-			search.DefaultStreamCache.Set(url, info)
-		}
-		return StreamResolvedMsg{
-			URL:  url,
-			Info: info,
-			Err:  err,
-		}
-	}
-}
-
 func (m *AppModel) playNext() tea.Cmd {
 	if len(m.PlayQueue) == 0 {
 		return nil
@@ -127,11 +127,7 @@ func (m *AppModel) playNext() tea.Cmd {
 		}
 	}
 	m.QueueIndex = nextIdx
-	m.prefetchUpcomingTracks()
 	song := m.PlayQueue[m.QueueIndex]
-	if stringutil.IsURL(song.URL) && !net.IsOnline() {
-		return m.ShowStatus("Network unavailable: cannot play next track.")
-	}
 
 	statusCmd := m.ShowStatus("Playing: " + song.Title)
 	artistHint := song.Artist
@@ -156,9 +152,6 @@ func (m *AppModel) playPrevious() tea.Cmd {
 	}
 	m.QueueIndex = prevIdx
 	song := m.PlayQueue[m.QueueIndex]
-	if stringutil.IsURL(song.URL) && !net.IsOnline() {
-		return m.ShowStatus("Network unavailable: cannot play previous track.")
-	}
 
 	statusCmd := m.ShowStatus("Playing: " + song.Title)
 	artistHint := song.Artist
@@ -219,23 +212,23 @@ func (m *AppModel) handlePlaybackKey(keyStr string) tea.Cmd {
 		return nil
 
 	case "r", "R":
-		if m.LastPlayedPath != "" {
-			if stringutil.IsURL(m.LastPlayedPath) && !net.IsOnline() {
-				return m.ShowStatus("Network unavailable: cannot stream track.")
+		if m.LastPlayedPath == "" {
+			return nil
+		}
+		m.cancelRequest()
+		path, title := m.LastPlayedPath, m.CurrentLyricsTitle
+		return m.withStreamHelper(path, func() tea.Cmd {
+			if err := m.loadTrack(title, path, 0); err != nil {
+				return m.ShowStatus("Replay failed: " + err.Error())
 			}
-			_ = m.Player.Load(m.LastPlayedPath, "replace")
-			_ = m.Player.Play()
 			if m.EventBus != nil {
 				m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StatePlaying})
 			}
+			m.sessionTrackLoaded = true
 			m.LyricsScrollOffset = 0
 			m.LyricsAutoScroll = true
-			statusCmd := m.ShowStatus("Replaying...")
-			durSec := stringutil.ParseDuration("")
-			fetchCmd := m.fetchLyricsCmd(m.CurrentLyricsTitle, m.LastPlayedPath, durSec, "")
-			return tea.Batch(statusCmd, fetchCmd)
-		}
-		return nil
+			return tea.Batch(m.ShowStatus("Replaying..."), m.fetchLyricsCmd(title, path, 0, ""))
+		})
 
 	case "left":
 		_ = m.Player.Seek(-5.0)
@@ -257,7 +250,7 @@ func (m *AppModel) handlePlaybackKey(keyStr string) tea.Cmd {
 		if m.EventBus != nil {
 			m.EventBus.Publish(eventbus.EventVolumeChanged, eventbus.VolumeChangedEvent{Volume: m.Player.Volume()})
 		}
-		m.saveCurrentState()
+		m.savePreferences()
 		return nil
 
 	case "-", "_":
@@ -266,7 +259,7 @@ func (m *AppModel) handlePlaybackKey(keyStr string) tea.Cmd {
 		if m.EventBus != nil {
 			m.EventBus.Publish(eventbus.EventVolumeChanged, eventbus.VolumeChangedEvent{Volume: m.Player.Volume()})
 		}
-		m.saveCurrentState()
+		m.savePreferences()
 		return nil
 
 	case "a", "A":
@@ -289,7 +282,7 @@ func (m *AppModel) handlePlaybackKey(keyStr string) tea.Cmd {
 
 	case "o", "O":
 		m.Autoplay = !m.Autoplay
-		m.saveCurrentState()
+		m.savePreferences()
 		autoStr := "OFF"
 		if m.Autoplay {
 			autoStr = "ON"
@@ -312,19 +305,21 @@ func (m *AppModel) handlePlaybackKey(keyStr string) tea.Cmd {
 	case "t", "T":
 		m.Theme = theme.CycleTheme(m.Theme.Name)
 		m.Styles = theme.MakeStyles(m.Theme)
-		m.saveCurrentState()
+		m.savePreferences()
 		return m.ShowStatus("Theme: " + m.Theme.Name)
 
 	case "u", "U":
+		m.cancelRequest()
 		m.ShowInputPrompt = true
 		m.InputPromptTitle = "Paste YouTube URL"
 		m.InputPromptText = ""
 		m.InputPromptCallback = func(text string) tea.Cmd {
+			text = strings.TrimSpace(text)
 			if text == "" {
 				return nil
 			}
-			if !net.IsOnline() {
-				return m.ShowStatus("Network unavailable.")
+			if !stringutil.IsURL(text) {
+				return m.ShowStatus("Enter an HTTP or HTTPS URL.")
 			}
 			statusCmd := m.ShowStatus("Resolving stream URL...")
 			resolveCmd := m.resolveStreamCmd(text)

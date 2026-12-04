@@ -1,6 +1,6 @@
 module vibe-fi
 
-go 1.27.1
+go 1.22.0
 
 require (
 	github.com/charmbracelet/bubbletea v1.3.4

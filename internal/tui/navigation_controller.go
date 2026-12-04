@@ -3,13 +3,13 @@ package tui
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"vibe-fi/internal/service/playlist"
 	"vibe-fi/internal/tui/components"
 	"vibe-fi/internal/tui/theme"
-	"vibe-fi/internal/utils/net"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -107,7 +107,7 @@ func (m *AppModel) handleIntroKey(keyStr string) tea.Cmd {
 	case "t", "T":
 		m.Theme = theme.CycleTheme(m.Theme.Name)
 		m.Styles = theme.MakeStyles(m.Theme)
-		m.saveCurrentState()
+		m.savePreferences()
 		m.StatusMessage = ""
 		return nil
 	case "?":
@@ -251,7 +251,7 @@ func (m *AppModel) handleSearchInputKey(msg tea.KeyMsg) tea.Cmd {
 		}
 	case "backspace":
 		if len(m.SearchQuery) > 0 {
-			m.SearchQuery = m.SearchQuery[:len(m.SearchQuery)-1]
+			m.SearchQuery = stringutil.TrimLastRune(m.SearchQuery)
 		}
 	default:
 		if len(msg.Runes) > 0 {
@@ -357,7 +357,9 @@ func (m *AppModel) handlePlaylistBrowserKey(keyStr string) tea.Cmd {
 		m.InputPromptText = ""
 		m.InputPromptCallback = func(text string) tea.Cmd {
 			if text != "" {
-				_ = m.PlaylistManager.CreatePlaylist(text)
+				if err := m.PlaylistManager.CreatePlaylist(text); err != nil {
+					return m.ShowStatus("Could not create playlist: " + err.Error())
+				}
 				m.Playlists = m.PlaylistManager.ListPlaylists()
 				m.updatePreviewSongs()
 				return m.ShowStatus("Created playlist: " + text)
@@ -372,7 +374,9 @@ func (m *AppModel) handlePlaylistBrowserKey(keyStr string) tea.Cmd {
 			m.InputPromptText = oldName
 			m.InputPromptCallback = func(text string) tea.Cmd {
 				if text != "" && text != oldName {
-					_ = m.PlaylistManager.RenamePlaylist(oldName, text)
+					if err := m.PlaylistManager.RenamePlaylist(oldName, text); err != nil {
+						return m.ShowStatus("Could not rename playlist: " + err.Error())
+					}
 					m.Playlists = m.PlaylistManager.ListPlaylists()
 					m.updatePreviewSongs()
 					return m.ShowStatus("Renamed to: " + text)
@@ -388,7 +392,9 @@ func (m *AppModel) handlePlaylistBrowserKey(keyStr string) tea.Cmd {
 			m.ConfirmDialogPrompt = fmt.Sprintf("Delete playlist %q?", name)
 			m.ConfirmDialogSelection = 1 // Default to NO
 			m.ConfirmDialogCallback = func() tea.Cmd {
-				_ = m.PlaylistManager.DeletePlaylist(name)
+				if err := m.PlaylistManager.DeletePlaylist(name); err != nil {
+					return m.ShowStatus("Could not delete playlist: " + err.Error())
+				}
 				m.Playlists = m.PlaylistManager.ListPlaylists()
 				if m.SelectionIndex >= len(m.Playlists) && m.SelectionIndex > 0 {
 					m.SelectionIndex--
@@ -433,7 +439,7 @@ func (m *AppModel) handlePlaylistSongsKey(keyStr string) tea.Cmd {
 	case "enter":
 		if len(m.PlaylistSongs) > 0 && m.SelectionIndex < len(m.PlaylistSongs) {
 			s := m.PlaylistSongs[m.SelectionIndex]
-			m.PlayQueue = m.PlaylistSongs
+			m.PlayQueue = slices.Clone(m.PlaylistSongs)
 			m.QueueIndex = m.SelectionIndex
 			m.IsPlayingFromPlaylist = true
 			m.PlayingPlaylistName = m.CurrentPlaylistName
@@ -453,7 +459,9 @@ func (m *AppModel) handlePlaylistSongsKey(keyStr string) tea.Cmd {
 			m.ConfirmDialogPrompt = fmt.Sprintf("Remove %q from playlist?", songTitle)
 			m.ConfirmDialogSelection = 1 // Default to NO
 			m.ConfirmDialogCallback = func() tea.Cmd {
-				_ = m.PlaylistManager.RemoveSongFromPlaylist(plName, idxToRemove)
+				if err := m.PlaylistManager.RemoveSongFromPlaylist(plName, idxToRemove); err != nil {
+					return m.ShowStatus("Could not remove track: " + err.Error())
+				}
 				m.PlaylistSongs = m.PlaylistManager.GetPlaylistSongs(plName)
 				if m.SelectionIndex >= len(m.PlaylistSongs) && m.SelectionIndex > 0 {
 					m.SelectionIndex--
@@ -497,13 +505,17 @@ func (m *AppModel) handlePlaylistSelectKey(keyStr string) tea.Cmd {
 		if len(m.Playlists) > 0 && m.SelectionIndex < len(m.Playlists) {
 			targetName := m.Playlists[m.SelectionIndex].Name
 			if m.Mode == components.ViewModePlaylistSelectMove {
-				_ = m.PlaylistManager.MoveSong(m.SongToMoveOrigin, m.SongToMoveIndex, targetName)
+				if err := m.PlaylistManager.MoveSong(m.SongToMoveOrigin, m.SongToMoveIndex, targetName); err != nil {
+					return m.ShowStatus("Could not move track: " + err.Error())
+				}
 				m.CurrentPlaylistName = m.SongToMoveOrigin
 				m.PlaylistSongs = m.PlaylistManager.GetPlaylistSongs(m.CurrentPlaylistName)
 				m.SetMode(components.ViewModePlaylistView)
 				return m.ShowStatus("Song moved to " + targetName)
 			}
-			_ = m.PlaylistManager.AddSongToPlaylist(targetName, m.SongToAdd)
+			if err := m.PlaylistManager.AddSongToPlaylist(targetName, m.SongToAdd); err != nil {
+				return m.ShowStatus("Could not add track: " + err.Error())
+			}
 			if m.PreviousMode != nil {
 				prev := *m.PreviousMode
 				m.PreviousMode = nil
@@ -548,9 +560,6 @@ func (m *AppModel) handleQueueKey(keyStr string) tea.Cmd {
 	case "enter":
 		if len(m.PlayQueue) > 0 && m.SelectionIndex < len(m.PlayQueue) {
 			song := m.PlayQueue[m.SelectionIndex]
-			if stringutil.IsURL(song.URL) && !net.IsOnline() {
-				return m.ShowStatus("Network unavailable.")
-			}
 			m.QueueIndex = m.SelectionIndex
 			m.SetMode(components.ViewModePlayback)
 			statusCmd := m.ShowStatus("Playing: " + song.Title)
@@ -607,8 +616,9 @@ func (m *AppModel) handleLyricsKey(keyStr string) tea.Cmd {
 }
 
 func (m *AppModel) updatePreviewSongs() {
-	if len(m.Playlists) > 0 && m.SelectionIndex >= 0 && m.SelectionIndex < len(m.Playlists) {
-		name := m.Playlists[m.SelectionIndex].Name
+	playlists := m.getFilteredPlaylists()
+	if m.SelectionIndex >= 0 && m.SelectionIndex < len(playlists) {
+		name := playlists[m.SelectionIndex].Name
 		m.PreviewSongs = m.PlaylistManager.GetPlaylistSongs(name)
 	} else {
 		m.PreviewSongs = nil
@@ -617,6 +627,14 @@ func (m *AppModel) updatePreviewSongs() {
 
 // handleFilterKey processes keyboard input when in-view live filtering is active.
 func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
+	if m.Mode == components.ViewModePlaylistBrowser {
+		query, selected := m.FilterQuery, m.SelectionIndex
+		defer func() {
+			if m.Mode == components.ViewModePlaylistBrowser && (query != m.FilterQuery || selected != m.SelectionIndex) {
+				m.updatePreviewSongs()
+			}
+		}()
+	}
 	keyStr := msg.String()
 	switch keyStr {
 	case "esc":
@@ -627,7 +645,6 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 		return m.ShowStatus("Filter cleared.")
 
 	case "enter":
-		m.FilterMode = false
 		switch m.Mode {
 		case components.ViewModeLibrary:
 			filtered := m.getFilteredLibraryItems()
@@ -636,6 +653,7 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 				if item.IsDirectory {
 					m.CurrentPath = item.Path
 					m.LibraryItems, _ = m.Library.ListDirectory(item.Path)
+					m.FilterMode = false
 					m.FilterQuery = ""
 					m.SelectionIndex = 0
 					m.ScrollOffset = 0
@@ -646,6 +664,7 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 					m.PlayQueue = []playlist.PlaylistSong{{Title: title, URL: item.Path, Duration: item.Duration, Artist: artist}}
 					m.QueueIndex = 0
 					m.IsPlayingFromPlaylist = false
+					m.PlayingPlaylistName = ""
 					m.SetMode(components.ViewModePlayback)
 					statusCmd := m.ShowStatus("Playing: " + title)
 					playCmd := m.StartTrackPlayback(title, item.Path, item.Duration, artist)
@@ -667,7 +686,7 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 			filtered := m.getFilteredPlaylistSongs()
 			if len(filtered) > 0 && m.SelectionIndex < len(filtered) {
 				s := filtered[m.SelectionIndex]
-				m.PlayQueue = filtered
+				m.PlayQueue = slices.Clone(filtered)
 				m.QueueIndex = m.SelectionIndex
 				m.IsPlayingFromPlaylist = true
 				m.PlayingPlaylistName = m.CurrentPlaylistName
@@ -681,11 +700,9 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 			filtered := m.getFilteredQueue()
 			if len(filtered) > 0 && m.SelectionIndex < len(filtered) {
 				s := filtered[m.SelectionIndex]
-				for idx, qSong := range m.PlayQueue {
-					if qSong.URL == s.URL && qSong.Title == s.Title {
-						m.QueueIndex = idx
-						break
-					}
+				m.QueueIndex = m.SelectionIndex
+				if m.FilterQuery != "" {
+					m.QueueIndex = m.queueFilter.indices[m.SelectionIndex]
 				}
 				m.SetMode(components.ViewModePlayback)
 				statusCmd := m.ShowStatus("Playing: " + s.Title)
@@ -726,9 +743,8 @@ func (m *AppModel) handleFilterKey(msg tea.KeyMsg) tea.Cmd {
 		}
 
 	case "backspace":
-		runes := []rune(m.FilterQuery)
-		if len(runes) > 0 {
-			m.FilterQuery = string(runes[:len(runes)-1])
+		if m.FilterQuery != "" {
+			m.FilterQuery = stringutil.TrimLastRune(m.FilterQuery)
 			m.SelectionIndex = 0
 			m.ScrollOffset = 0
 		} else {

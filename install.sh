@@ -5,7 +5,7 @@
 # Supports instant pre-built binary installation or source build
 # ==============================================================================
 
-set -e
+set -eo pipefail
 
 REPO="Swadesh-c0de/vibe-fi-go"
 
@@ -44,6 +44,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --version|-v)
+            if [ "$#" -lt 2 ] || [[ "$2" == -* ]]; then
+                echo "Error: --version requires a release tag." >&2
+                exit 2
+            fi
             VERSION="$2"
             shift 2
             ;;
@@ -119,15 +123,21 @@ if [ "$UNINSTALL" = true ]; then
     exit 0
 fi
 
-mkdir -p "${TARGET_DIR}"
-
 TMP_DIR="$(mktemp -d)"
+INSTALL_AS=()
+if [ "$GLOBAL_INSTALL" = true ] && [ "$EUID" -ne 0 ]; then
+    INSTALL_AS=(sudo)
+fi
+STAGED_BINARY=""
 cleanup() {
+    if [ -n "$STAGED_BINARY" ]; then
+        "${INSTALL_AS[@]}" rm -f "$STAGED_BINARY"
+    fi
     rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
 
-INSTALL_SUCCESS=false
+CANDIDATE=""
 
 # Method 1: Pre-built Binary Download (Fast, zero dependencies needed)
 if [ "$FORCE_BUILD" = false ]; then
@@ -151,24 +161,18 @@ if [ "$FORCE_BUILD" = false ]; then
             if [ -f "${TMP_DIR}/vibe" ]; then
                 echo -e "${GREEN}Downloaded pre-built binary successfully!${NC}"
 
-                if [ "$GLOBAL_INSTALL" = true ] && [ "$EUID" -ne 0 ]; then
-                    sudo install -m 755 "${TMP_DIR}/vibe" "${TARGET_DIR}/vibe"
-                else
-                    install -m 755 "${TMP_DIR}/vibe" "${TARGET_DIR}/vibe"
-                fi
-
-                INSTALL_SUCCESS=true
+                CANDIDATE="${TMP_DIR}/vibe"
             fi
         fi
     fi
 
-    if [ "$INSTALL_SUCCESS" = false ]; then
+    if [ -z "$CANDIDATE" ]; then
         echo -e "  ${YELLOW}[i] Pre-built release not found or network unavailable.${NC}"
     fi
 fi
 
 # Method 2: Build from Source (Fallback or if --build is specified)
-if [ "$INSTALL_SUCCESS" = false ]; then
+if [ -z "$CANDIDATE" ]; then
     if [ ! -f "cmd/vibe/main.go" ]; then
         echo -e "${RED}Error: Cannot build from source because source files are not present.${NC}"
         echo "Please clone the repository first:"
@@ -177,11 +181,17 @@ if [ "$INSTALL_SUCCESS" = false ]; then
         exit 1
     fi
 
+    if [ "$VERSION" != "latest" ] && [ "$(git describe --tags --exact-match 2>/dev/null || true)" != "$VERSION" ]; then
+        echo "Error: no binary for $VERSION. Check out that exact Git tag to build it from source." >&2
+        exit 1
+    fi
+
     echo -e "${BOLD}:: Building from source...${NC}"
 
     if ! command -v go >/dev/null 2>&1; then
         echo -e "${RED}Error: Go compiler is not installed.${NC}"
-        echo "Please install Go 1.20+ from https://go.dev/dl/"
+        GO_MINIMUM="$(awk '$1 == "go" { print $2; exit }' go.mod)"
+        echo "Please install Go ${GO_MINIMUM}+ from https://go.dev/dl/"
         exit 1
     fi
 
@@ -197,28 +207,16 @@ if [ "$INSTALL_SUCCESS" = false ]; then
 
     mkdir -p build
     if go build -ldflags="-s -w" -o build/vibe ./cmd/vibe; then
-        cp build/vibe ./vibe
-        echo -e "${GREEN}Build successful:${NC} ./vibe"
-
-        if [ "$GLOBAL_INSTALL" = true ] && [ "$EUID" -ne 0 ]; then
-            sudo install -m 755 build/vibe "${TARGET_DIR}/vibe"
-        else
-            install -m 755 build/vibe "${TARGET_DIR}/vibe"
-        fi
-        INSTALL_SUCCESS=true
+        CANDIDATE="build/vibe"
     else
         echo -e "${RED}Build from source failed.${NC}"
         exit 1
     fi
 fi
 
-# Post-Install Verification
-echo ""
-echo -e "${GREEN}Installed:${NC} ${TARGET_DIR}/vibe"
-
-# Verify Runtime Dependencies (libmpv)
-if [ "$NO_DEPS" = false ] && [ -f "${TARGET_DIR}/vibe" ]; then
-    if ! "${TARGET_DIR}/vibe" --version >/dev/null 2>&1; then
+# The existing installation is replaced after the candidate runs successfully.
+if ! "$CANDIDATE" --version >/dev/null 2>&1; then
+    if [ "$NO_DEPS" = false ]; then
         echo ""
         echo -e "${YELLOW}:: Notice: Runtime dependency 'libmpv' is missing.${NC}"
 
@@ -228,7 +226,12 @@ if [ "$NO_DEPS" = false ] && [ -f "${TARGET_DIR}/vibe" ]; then
         fi
 
         AUTO_INSTALLED=false
-        if [ "$EUID" -eq 0 ] || [ -n "$SUDO" ]; then
+        if [ "$OS" = "darwin" ] && command -v brew >/dev/null 2>&1; then
+            echo -e "${CYAN}:: Installing mpv via Homebrew...${NC}"
+            if brew install mpv; then
+                AUTO_INSTALLED=true
+            fi
+        elif [ "$EUID" -eq 0 ] || [ -n "$SUDO" ]; then
             if command -v apt-get >/dev/null 2>&1; then
                 echo -e "${CYAN}:: Installing libmpv via apt...${NC}"
                 if $SUDO apt-get update -qq && ($SUDO apt-get install -y --no-install-recommends libmpv2 2>/dev/null || $SUDO apt-get install -y --no-install-recommends mpv 2>/dev/null); then
@@ -236,7 +239,7 @@ if [ "$NO_DEPS" = false ] && [ -f "${TARGET_DIR}/vibe" ]; then
                 fi
             elif command -v pacman >/dev/null 2>&1; then
                 echo -e "${CYAN}:: Installing mpv via pacman...${NC}"
-                if $SUDO pacman -Sy --noconfirm mpv; then
+                if $SUDO pacman -S --needed --noconfirm mpv; then
                     AUTO_INSTALLED=true
                 fi
             elif command -v dnf >/dev/null 2>&1; then
@@ -252,11 +255,6 @@ if [ "$NO_DEPS" = false ] && [ -f "${TARGET_DIR}/vibe" ]; then
             elif command -v apk >/dev/null 2>&1; then
                 echo -e "${CYAN}:: Installing mpv-libs via apk...${NC}"
                 if $SUDO apk add mpv-libs 2>/dev/null; then
-                    AUTO_INSTALLED=true
-                fi
-            elif [ "$OS" = "darwin" ] && command -v brew >/dev/null 2>&1; then
-                echo -e "${CYAN}:: Installing mpv via Homebrew...${NC}"
-                if brew install mpv; then
                     AUTO_INSTALLED=true
                 fi
             fi
@@ -284,7 +282,26 @@ if [ "$NO_DEPS" = false ] && [ -f "${TARGET_DIR}/vibe" ]; then
             echo ""
         fi
     fi
+    if ! "$CANDIDATE" --version >/dev/null; then
+        echo "Error: the Vibe-Fi binary could not run. Installation failed." >&2
+        exit 1
+    fi
 fi
+
+if [ -d "$TARGET_DIR/vibe" ]; then
+    echo "Error: $TARGET_DIR/vibe is a directory." >&2
+    exit 1
+fi
+"${INSTALL_AS[@]}" mkdir -p "$TARGET_DIR"
+STAGED_BINARY="$("${INSTALL_AS[@]}" mktemp "$TARGET_DIR/.vibe-install.XXXXXX")"
+"${INSTALL_AS[@]}" install -m 755 "$CANDIDATE" "$STAGED_BINARY"
+if ! "$STAGED_BINARY" --version >/dev/null; then
+    echo "Error: the staged Vibe-Fi binary could not run." >&2
+    exit 1
+fi
+"${INSTALL_AS[@]}" mv -f "$STAGED_BINARY" "$TARGET_DIR/vibe"
+STAGED_BINARY=""
+echo -e "${GREEN}Installed:${NC} ${TARGET_DIR}/vibe"
 
 if [ "$TARGET_DIR" = "${HOME}/.local/bin" ]; then
     if [[ ":$PATH:" != *":${TARGET_DIR}:"* ]]; then

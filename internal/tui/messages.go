@@ -19,7 +19,7 @@ type StatusMsg struct {
 }
 
 // ClearStatusMsg removes the transient message when it expires.
-type ClearStatusMsg struct{}
+type ClearStatusMsg struct{ ID uint64 }
 
 // LyricsFetchedMsg delivers asynchronously fetched lyrics.
 type LyricsFetchedMsg struct {
@@ -32,16 +32,18 @@ type LyricsFetchedMsg struct {
 
 // SearchResultsMsg delivers async YouTube search results.
 type SearchResultsMsg struct {
-	Query   string
-	Results []search.SearchResult
-	Err     error
+	RequestID uint64
+	Query     string
+	Results   []search.SearchResult
+	Err       error
 }
 
 // StreamResolvedMsg delivers async YouTube URL stream resolution.
 type StreamResolvedMsg struct {
-	URL  string
-	Info search.StreamInfo
-	Err  error
+	RequestID uint64
+	URL       string
+	Info      search.StreamInfo
+	Err       error
 }
 
 // UpdateDiscoveredMsg notifies when a newer version is available.

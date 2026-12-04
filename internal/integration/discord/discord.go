@@ -1,10 +1,11 @@
 package discord
 
 import (
-	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,146 +13,155 @@ import (
 	"time"
 )
 
-const defaultClientID = "1198647007788449902"
+const (
+	defaultClientID = "1198647007788449902"
+	ipcTimeout      = 250 * time.Millisecond
+)
 
-// Client manages direct Unix domain socket connection to Discord IPC.
-type Client struct {
-	mu        sync.Mutex
-	conn      net.Conn
-	clientID  string
-	connected bool
+type presence struct {
+	title, artist string
+	clear         bool
 }
 
-// NewClient creates a new Discord RPC client.
+// Client delivers the latest presence update on a background IPC worker.
+type Client struct {
+	mu      sync.Mutex
+	updates chan presence
+	done    chan struct{}
+	closed  bool
+}
+
 func NewClient(clientID string) *Client {
 	if clientID == "" {
 		clientID = defaultClientID
 	}
-	c := &Client{clientID: clientID}
-	c.connect()
+	return startClient(clientID, nil)
+}
+
+func startClient(clientID string, conn net.Conn) *Client {
+	c := &Client{updates: make(chan presence, 1), done: make(chan struct{})}
+	go c.run(clientID, conn)
 	return c
 }
 
-func (c *Client) connect() {
-	var sockPaths []string
-
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-		for i := 0; i < 10; i++ {
-			sockPaths = append(sockPaths, filepath.Join(xdg, fmt.Sprintf("discord-ipc-%d", i)))
+func (c *Client) run(clientID string, conn net.Conn) {
+	defer close(c.done)
+	for update := range c.updates {
+		if conn == nil && !update.clear {
+			conn = connect(clientID)
+		}
+		if conn != nil && sendPresence(conn, update) != nil {
+			_ = conn.Close()
+			conn = nil
 		}
 	}
-	for i := 0; i < 10; i++ {
-		sockPaths = append(sockPaths, filepath.Join(os.TempDir(), fmt.Sprintf("discord-ipc-%d", i)))
+	if conn != nil {
+		_ = sendFrame(conn, 2, []byte("{}"))
+		_ = conn.Close()
 	}
+}
 
-	for _, p := range sockPaths {
-		if _, err := os.Stat(p); err != nil {
+func connect(clientID string) net.Conn {
+	ctx, cancel := context.WithTimeout(context.Background(), ipcTimeout)
+	defer cancel()
+	dialer := net.Dialer{}
+	handshake, _ := json.Marshal(map[string]any{"v": 1, "client_id": clientID})
+	for _, dir := range []string{os.Getenv("XDG_RUNTIME_DIR"), os.TempDir()} {
+		if dir == "" {
 			continue
 		}
-		conn, err := net.DialTimeout("unix", p, 250*time.Millisecond)
-		if err == nil {
-			c.conn = conn
-			c.connected = true
-			c.sendHandshake()
-			return
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			path := filepath.Join(dir, fmt.Sprintf("discord-ipc-%d", i))
+			conn, err := dialer.DialContext(ctx, "unix", path)
+			if err != nil {
+				continue
+			}
+			if sendFrame(conn, 0, handshake) == nil {
+				return conn
+			}
+			_ = conn.Close()
 		}
 	}
+	return nil
 }
 
-func (c *Client) sendHandshake() {
-	handshake := map[string]interface{}{
-		"v":         1,
-		"client_id": c.clientID,
+func sendFrame(conn net.Conn, opcode uint32, payload []byte) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(ipcTimeout)); err != nil {
+		return err
 	}
-	payload, _ := json.Marshal(handshake)
-	c.sendFrame(0, payload)
+	frame := make([]byte, 8+len(payload))
+	binary.LittleEndian.PutUint32(frame, opcode)
+	binary.LittleEndian.PutUint32(frame[4:], uint32(len(payload)))
+	copy(frame[8:], payload)
+	n, err := conn.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
-func (c *Client) sendFrame(opcode int, payload []byte) {
-	if c.conn == nil {
-		return
-	}
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.LittleEndian, int32(opcode))
-	_ = binary.Write(&buf, binary.LittleEndian, int32(len(payload)))
-	buf.Write(payload)
-
-	_, err := c.conn.Write(buf.Bytes())
-	if err != nil {
-		_ = c.conn.Close()
-		c.conn = nil
-		c.connected = false
-	}
-}
-
-// UpdatePresence updates active song and artist on Discord.
-func (c *Client) UpdatePresence(songTitle, artist string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.connected {
-		c.connect()
-	}
-	if !c.connected {
-		return
+func sendPresence(conn net.Conn, update presence) error {
+	var activity map[string]any
+	if !update.clear {
+		activity = map[string]any{
+			"details": update.title,
+			"state":   update.artist,
+			"assets": map[string]string{
+				"large_image": "vibe_fi_logo",
+				"large_text":  "Vibe-Fi Terminal Music Player",
+			},
+			"timestamps": map[string]int64{"start": time.Now().Unix()},
+		}
 	}
 
-	activity := map[string]interface{}{
-		"details": songTitle,
-		"state":   artist,
-		"assets": map[string]string{
-			"large_image": "vibe_fi_logo",
-			"large_text":  "Vibe-Fi Terminal Music Player",
-		},
-		"timestamps": map[string]int64{
-			"start": time.Now().Unix(),
-		},
-	}
-
-	payload := map[string]interface{}{
+	payload, err := json.Marshal(map[string]any{
 		"cmd": "SET_ACTIVITY",
-		"args": map[string]interface{}{
+		"args": map[string]any{
 			"pid":      os.Getpid(),
 			"activity": activity,
 		},
 		"nonce": fmt.Sprintf("%d", time.Now().UnixNano()),
+	})
+	if err != nil {
+		return err
 	}
-
-	data, err := json.Marshal(payload)
-	if err == nil {
-		c.sendFrame(1, data)
-	}
+	return sendFrame(conn, 1, payload)
 }
 
-// ClearPresence clears presence state.
-func (c *Client) ClearPresence() {
+func (c *Client) post(update presence) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.connected {
+	if c.closed {
 		return
 	}
-
-	payload := map[string]interface{}{
-		"cmd": "SET_ACTIVITY",
-		"args": map[string]interface{}{
-			"pid": os.Getpid(),
-		},
-		"nonce": fmt.Sprintf("%d", time.Now().UnixNano()),
+	select {
+	case c.updates <- update:
+		return
+	default:
 	}
-	data, err := json.Marshal(payload)
-	if err == nil {
-		c.sendFrame(1, data)
+	// The worker may have taken the queued update after the first select.
+	select {
+	case <-c.updates:
+	default:
 	}
+	c.updates <- update
 }
 
-// Close disconnects the Unix domain socket.
+func (c *Client) UpdatePresence(songTitle, artist string) {
+	c.post(presence{title: songTitle, artist: artist})
+}
+
+func (c *Client) ClearPresence() {
+	c.post(presence{clear: true})
+}
+
+// Close delivers the last queued update and disconnects the worker.
 func (c *Client) Close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		c.sendFrame(2, []byte("{}"))
-		_ = c.conn.Close()
-		c.conn = nil
-		c.connected = false
+	if !c.closed {
+		c.closed = true
+		close(c.updates)
 	}
+	c.mu.Unlock()
+	<-c.done
 }

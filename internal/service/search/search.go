@@ -1,17 +1,22 @@
 package search
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"vibe-fi/internal/utils/bottle"
-	"vibe-fi/internal/utils/net"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -31,256 +36,288 @@ type StreamInfo struct {
 	StreamURL string
 }
 
-// SearchYouTube invokes yt-dlp safely and parses results.
-func SearchYouTube(query string, limit int) ([]SearchResult, error) {
-	var results []SearchResult
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return results, nil
-	}
-	if !net.IsOnline() {
-		return results, fmt.Errorf("network unavailable")
-	}
-
-	ytdlPath := bottle.FindExecutable("yt-dlp")
-	if ytdlPath == "" {
-		return results, fmt.Errorf("yt-dlp not found")
-	}
-
-	searchTerm := fmt.Sprintf("ytsearch%d:%s", limit, query)
-	args := []string{
-		"--print",
-		"%(title)s|%(uploader)s|%(webpage_url)s|%(duration_string)s",
-		"--flat-playlist",
-		"--no-warnings",
-		"--extractor-args", "youtube:player_client=android,web",
-		searchTerm,
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, ytdlPath, args...)
-	out, err := cmd.Output()
-	if err != nil {
-		return results, err
-	}
-
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r\n")
-		if line == "" {
-			continue
-		}
-
-		// Parse from right: duration, URL, uploader, title
-		lastPipe := strings.LastIndex(line, "|")
-		if lastPipe == -1 {
-			continue
-		}
-		secondLast := strings.LastIndex(line[:lastPipe], "|")
-		if secondLast == -1 {
-			continue
-		}
-		thirdLast := strings.LastIndex(line[:secondLast], "|")
-
-		var rawTitle, uploader string
-		if thirdLast != -1 {
-			rawTitle = line[:thirdLast]
-			uploader = line[thirdLast+1 : secondLast]
-		} else {
-			rawTitle = line[:secondLast]
-		}
-
-		title := stringutil.SanitizeText(rawTitle)
-		url := line[secondLast+1 : lastPipe]
-		duration := line[lastPipe+1:]
-
-		if uploader != "" && uploader != "NA" {
-			uploader = strings.TrimSuffix(uploader, " - Topic")
-			if !strings.Contains(title, " - ") && uploader != "" {
-				title = uploader + " - " + title
-			}
-		}
-
-		if duration == "" || duration == "NA" {
-			duration = "--:--"
-		}
-
-		if title != "" && url != "" {
-			results = append(results, SearchResult{
-				Title:    title,
-				URL:      url,
-				Duration: duration,
-				Uploader: uploader,
-			})
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return results, err
-	}
-
-	return results, nil
+type videoInfo struct {
+	ID         string  `json:"id"`
+	Title      string  `json:"title"`
+	Uploader   string  `json:"uploader"`
+	Channel    string  `json:"channel"`
+	WebpageURL string  `json:"webpage_url"`
+	URL        string  `json:"url"`
+	Duration   float64 `json:"duration"`
 }
 
-// ResolveStreamInfo extracts media title, artist, duration, and direct stream URL.
-func ResolveStreamInfo(url string) (StreamInfo, error) {
-	var info StreamInfo
-	if !net.IsOnline() {
-		return info, fmt.Errorf("network unavailable")
+func (info videoInfo) artist() string {
+	name := info.Uploader
+	if name == "" {
+		name = info.Channel
+	}
+	return strings.TrimSuffix(stringutil.SanitizeText(name), " - Topic")
+}
+
+// SearchYouTube invokes yt-dlp and decodes one JSON object per match.
+func SearchYouTube(ctx context.Context, query string, limit int) ([]SearchResult, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
 	}
 
-	ytdlPath := bottle.FindExecutable("yt-dlp")
-	if ytdlPath == "" {
-		return info, fmt.Errorf("yt-dlp not found")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	args := []string{
-		"-f", "251/140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-		"--print", "%(title)s|%(uploader)s|%(duration_string)s",
-		"-g",
-		"--no-warnings",
-		"--extractor-args", "youtube:player_client=android,web",
-		url,
-	}
-
-	cmd := exec.CommandContext(ctx, ytdlPath, args...)
-	out, err := cmd.Output()
+	program, err := bottle.EnsureYtdlp(ctx)
 	if err != nil {
-		return info, err
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	searchTerm := fmt.Sprintf("ytsearch%d:%s", limit, query)
+	out, err := runYtdlp(ctx, program, "--flat-playlist", "--", searchTerm)
+	if err != nil {
+		return nil, err
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if len(lines) == 0 {
-		return info, fmt.Errorf("no output from stream resolver")
-	}
+	var results []SearchResult
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var info videoInfo
+		err := decoder.Decode(&info)
+		if err == io.EOF {
+			return results, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid yt-dlp search output: %w", err)
+		}
+		title := stringutil.SanitizeText(info.Title)
+		artist := info.artist()
+		if title == "" {
+			continue
+		}
+		if artist != "" && !strings.Contains(title, " - ") {
+			title = artist + " - " + title
+		}
 
-	// First line is metadata %(title)s|%(uploader)s|%(duration_string)s
-	metaLine := strings.TrimRight(lines[0], "\r")
-	metaParts := strings.Split(metaLine, "|")
-	if len(metaParts) >= 3 {
-		info.Title = metaParts[0]
-		info.Artist = strings.TrimSuffix(metaParts[1], " - Topic")
-		info.Duration = stringutil.ParseDuration(metaParts[2])
-	} else if len(metaParts) > 0 {
-		info.Title = metaParts[0]
+		source := info.WebpageURL
+		if !stringutil.IsURL(source) {
+			source = info.URL
+		}
+		if !stringutil.IsURL(source) && info.ID != "" {
+			source = "https://www.youtube.com/watch?v=" + url.QueryEscape(info.ID)
+		}
+		if !stringutil.IsURL(source) {
+			continue
+		}
+		duration := "--:--"
+		if info.Duration > 0 {
+			duration = stringutil.FormatDuration(info.Duration)
+		}
+		results = append(results, SearchResult{Title: title, URL: source, Duration: duration, Uploader: artist})
 	}
+}
 
-	// Last non-empty line is stream URL
-	for i := len(lines) - 1; i >= 1; i-- {
-		candidate := strings.TrimSpace(lines[i])
-		if candidate != "" && stringutil.IsURL(candidate) {
-			info.StreamURL = candidate
-			break
+// ResolveStreamInfo extracts a single audio stream and its metadata.
+func ResolveStreamInfo(ctx context.Context, source string) (StreamInfo, error) {
+	program, err := bottle.EnsureYtdlp(ctx)
+	if err != nil {
+		return StreamInfo{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := runYtdlp(ctx, program, "--no-playlist",
+		"-f", "251/140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best", "--", source)
+	if err != nil {
+		return StreamInfo{}, err
+	}
+	var info videoInfo
+	if err := json.Unmarshal(out, &info); err != nil {
+		return StreamInfo{}, fmt.Errorf("invalid yt-dlp stream output: %w", err)
+	}
+	if !stringutil.IsURL(info.URL) {
+		return StreamInfo{}, fmt.Errorf("yt-dlp returned no playable stream URL")
+	}
+	return StreamInfo{Title: stringutil.SanitizeText(info.Title), Artist: info.artist(), Duration: info.Duration, StreamURL: info.URL}, nil
+}
+
+func runYtdlp(ctx context.Context, program string, args ...string) ([]byte, error) {
+	options := []string{"--dump-json", "--skip-download", "--no-warnings", "--extractor-args", "youtube:player_client=android,web"}
+	commandArgs := append(options, args...)
+	out, err := exec.CommandContext(ctx, program, commandArgs...).Output()
+	if isTransientYtdlpError(err) && ctx.Err() == nil {
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			out, err = exec.CommandContext(ctx, program, commandArgs...).Output()
 		}
 	}
-	if info.StreamURL == "" && len(lines) >= 2 {
-		info.StreamURL = strings.TrimSpace(lines[len(lines)-1])
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	if info.StreamURL == "" {
-		info.StreamURL = url
+	if err != nil {
+		if message := ytdlpErrorMessage(err); message != "" {
+			return nil, fmt.Errorf("yt-dlp: %s: %w", message, err)
+		}
+		return nil, fmt.Errorf("yt-dlp: %w", err)
 	}
+	return out, nil
+}
 
-	return info, nil
+func isTransientYtdlpError(err error) bool {
+	message := strings.ToLower(ytdlpErrorMessage(err))
+	for _, detail := range []string{
+		"timed out", "temporary failure in name resolution", "failed to resolve",
+		"connection reset", "remote end closed connection",
+		"http error 500", "http error 502", "http error 503", "http error 504",
+	} {
+		if strings.Contains(message, detail) {
+			return true
+		}
+	}
+	return false
+}
+
+var diagnosticURL = regexp.MustCompile(`(?i)https?://[^\s<>]+`)
+
+func ytdlpErrorMessage(err error) string {
+	var exitError *exec.ExitError
+	if !errors.As(err, &exitError) {
+		return ""
+	}
+	for _, line := range strings.Split(string(exitError.Stderr), "\n") {
+		line = strings.TrimSpace(ansi.Strip(line))
+		if message, ok := strings.CutPrefix(line, "ERROR:"); ok {
+			message = diagnosticURL.ReplaceAllString(message, "<url>")
+			message = strings.Join(strings.Fields(stringutil.SanitizeText(message)), " ")
+			return ansi.Truncate(message, 240, "...")
+		}
+	}
+	return ""
 }
 
 type cachedStream struct {
 	info      StreamInfo
-	timestamp time.Time
+	storedAt  time.Time
+	expiresAt time.Time
+	retryAt   time.Time
+	failures  int
+	pending   bool
 }
 
-// StreamCache provides thread-safe in-memory caching and background pre-fetching
-// of direct audio streaming URLs (e.g. from yt-dlp) to enable gapless queue playback.
+// StreamCache stores resolved streams and throttles failed background lookups.
 type StreamCache struct {
 	mu      sync.RWMutex
-	streams map[string]cachedStream
-	pending map[string]bool
+	streams map[string]*cachedStream
 	TTL     time.Duration
 }
 
-// DefaultStreamCache is the global stream cache instance.
 var DefaultStreamCache = NewStreamCache()
 
-// NewStreamCache constructs an initialized StreamCache with a 4-hour TTL.
 func NewStreamCache() *StreamCache {
-	return &StreamCache{
-		streams: make(map[string]cachedStream),
-		pending: make(map[string]bool),
-		TTL:     4 * time.Hour,
-	}
+	return &StreamCache{streams: make(map[string]*cachedStream), TTL: 4 * time.Hour}
 }
 
-// Get retrieves a cached StreamInfo if present and not expired.
-func (c *StreamCache) Get(url string) (StreamInfo, bool) {
+func (entry *cachedStream) valid(now time.Time, ttl time.Duration) bool {
+	return entry != nil && entry.info.StreamURL != "" && now.Sub(entry.storedAt) <= ttl &&
+		(entry.expiresAt.IsZero() || now.Before(entry.expiresAt))
+}
+
+func (c *StreamCache) Get(source string) (StreamInfo, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-
-	entry, ok := c.streams[url]
-	if !ok {
-		return StreamInfo{}, false
+	if entry := c.streams[source]; entry.valid(time.Now(), c.TTL) {
+		return entry.info, true
 	}
-	if time.Since(entry.timestamp) > c.TTL {
-		return StreamInfo{}, false
-	}
-	return entry.info, true
+	return StreamInfo{}, false
 }
 
-// Set stores a resolved StreamInfo in the cache.
-func (c *StreamCache) Set(url string, info StreamInfo) {
+func (c *StreamCache) Set(source string, info StreamInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	c.streams[url] = cachedStream{
-		info:      info,
-		timestamp: time.Now(),
-	}
-	delete(c.pending, url)
+	c.store(source, info)
 }
 
-// Has checks if a valid cached entry exists.
-func (c *StreamCache) Has(url string) bool {
-	_, ok := c.Get(url)
+func (c *StreamCache) store(source string, info StreamInfo) {
+	entry := c.entry(source)
+	*entry = cachedStream{info: info, storedAt: time.Now()}
+	if parsed, err := url.Parse(info.StreamURL); err == nil {
+		if seconds, err := strconv.ParseInt(parsed.Query().Get("expire"), 10, 64); err == nil && seconds > 0 {
+			entry.expiresAt = time.Unix(seconds, 0).Add(-15 * time.Second)
+		}
+	}
+}
+
+func (c *StreamCache) entry(source string) *cachedStream {
+	if entry := c.streams[source]; entry != nil {
+		return entry
+	}
+	const maxEntries = 256
+	if len(c.streams) >= maxEntries {
+		var oldestKey string
+		var oldest time.Time
+		for key, entry := range c.streams {
+			if !entry.pending && (oldestKey == "" || entry.storedAt.Before(oldest)) {
+				oldestKey, oldest = key, entry.storedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(c.streams, oldestKey)
+		}
+	}
+	entry := &cachedStream{storedAt: time.Now()}
+	c.streams[source] = entry
+	return entry
+}
+
+func (c *StreamCache) Has(source string) bool {
+	_, ok := c.Get(source)
 	return ok
 }
 
-// PreFetch asynchronously resolves and caches stream info for url in the background.
-// If url is already cached or currently resolving, PreFetch returns immediately.
-func (c *StreamCache) PreFetch(url string) {
-	if url == "" {
+// Invalidate discards the stream that failed while preserving a newer resolution.
+func (c *StreamCache) Invalidate(source, stream string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry := c.streams[source]; entry != nil && entry.info.StreamURL == stream {
+		entry.info = StreamInfo{}
+		entry.retryAt = time.Now().Add(15 * time.Second)
+	}
+}
+
+func (c *StreamCache) PreFetch(source string) {
+	c.prefetch(source, ResolveStreamInfo)
+}
+
+func (c *StreamCache) prefetch(source string, resolve func(context.Context, string) (StreamInfo, error)) {
+	if source == "" {
 		return
 	}
 	c.mu.Lock()
-	if entry, ok := c.streams[url]; ok && time.Since(entry.timestamp) <= c.TTL {
+	now := time.Now()
+	entry := c.entry(source)
+	if entry.valid(now, c.TTL) || entry.pending || now.Before(entry.retryAt) {
 		c.mu.Unlock()
 		return
 	}
-	if c.pending[url] {
-		c.mu.Unlock()
-		return
-	}
-	c.pending[url] = true
+	entry.pending = true
 	c.mu.Unlock()
 
 	go func() {
-		info, err := ResolveStreamInfo(url)
-		if err == nil && info.StreamURL != "" {
-			c.Set(url, info)
-		} else {
-			c.mu.Lock()
-			delete(c.pending, url)
-			c.mu.Unlock()
+		info, err := resolve(context.Background(), source)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.streams[source] != entry || !entry.pending {
+			return
 		}
+		if err == nil {
+			c.store(source, info)
+			return
+		}
+		entry.pending = false
+		entry.failures = min(entry.failures+1, 5)
+		entry.retryAt = time.Now().Add(5 * time.Second << (entry.failures - 1))
 	}()
 }
 
-// Clear flushes all cached entries.
 func (c *StreamCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.streams = make(map[string]cachedStream)
-	c.pending = make(map[string]bool)
+	clear(c.streams)
 }

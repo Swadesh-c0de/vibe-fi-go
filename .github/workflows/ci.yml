@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus libmpv-dev pkg-config
+      - name: Test
+        run: dbus-run-session -- env VIBE_TEST_DBUS=1 go test ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: make build

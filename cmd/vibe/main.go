@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -8,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"vibe-fi/internal/config"
@@ -24,7 +24,6 @@ import (
 	"vibe-fi/internal/tui/components"
 	"vibe-fi/internal/utils/bottle"
 	"vibe-fi/internal/utils/mem"
-	"vibe-fi/internal/utils/net"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -38,6 +37,7 @@ func printHelp(progName string) {
 	fmt.Printf("  %s --bottle | -b        Inspect bottle dependency status\n", progName)
 	fmt.Printf("  %s --restore | -r       Restore last session track, seek & volume\n", progName)
 	fmt.Printf("  %s --no-update          Skip startup update check\n", progName)
+	fmt.Printf("  %s -- [FILE | QUERY]   Treat following arguments as playback inputs\n", progName)
 	fmt.Println()
 	fmt.Println("Controls:")
 	fmt.Println("  SPACE       Play / Pause toggle")
@@ -63,39 +63,63 @@ func printBottleStatus() {
 	}
 }
 
-func main() {
-	mem.TuneMemory()
+type cliOptions struct {
+	action         string
+	restoreSession bool
+	skipUpdate     bool
+	playbackInputs []string
+}
 
-	progName := filepath.Base(os.Args[0])
-	args := os.Args[1:]
-
-	restoreSession := false
-	skipUpdate := false
-	var playbackInputs []string
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+func parseArgs(args []string) (cliOptions, error) {
+	var options cliOptions
+	for i, arg := range args {
 		switch arg {
 		case "-h", "--help":
-			printHelp(progName)
-			return
+			options.action = "help"
+			return options, nil
 		case "-v", "--version":
-			fmt.Printf("Vibe-Fi v%s (Go, Bubble Tea, libmpv)\n", config.Version)
-			return
+			options.action = "version"
+			return options, nil
 		case "-b", "--bottle":
-			printBottleStatus()
-			return
+			options.action = "bottle"
+			return options, nil
 		case "-r", "--restore":
-			restoreSession = true
+			options.restoreSession = true
 		case "--no-update":
-			skipUpdate = true
+			options.skipUpdate = true
+		case "--":
+			options.playbackInputs = append(options.playbackInputs, args[i+1:]...)
+			return options, nil
 		default:
-			playbackInputs = append(playbackInputs, arg)
+			if strings.HasPrefix(arg, "-") && arg != "-" {
+				return cliOptions{}, fmt.Errorf("unknown option %q", arg)
+			}
+			options.playbackInputs = append(options.playbackInputs, arg)
 		}
 	}
+	return options, nil
+}
 
-	// Ensure modern stream resolver (yt-dlp)
-	_ = bottle.EnsureBottledYtdlp()
+func main() {
+	progName := filepath.Base(os.Args[0])
+	options, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v. See %s --help.\n", progName, err, progName)
+		os.Exit(2)
+	}
+	switch options.action {
+	case "help":
+		printHelp(progName)
+		return
+	case "version":
+		fmt.Printf("Vibe-Fi v%s (Go, Bubble Tea, libmpv)\n", config.Version)
+		return
+	case "bottle":
+		printBottleStatus()
+		return
+	}
+
+	mem.TuneMemory()
 
 	// Initialize libmpv Audio Player
 	mpvPlayer, err := player.NewMPVPlayer()
@@ -106,12 +130,11 @@ func main() {
 	defer mpvPlayer.Close()
 
 	app := tui.NewAppModel(mpvPlayer)
+	app.PrepareStream = bottle.EnsureYtdlp
 
 	// Process initial CLI playback inputs
 	var initialQueue []playlist.PlaylistSong
-	startPlayback := false
-
-	for _, input := range playbackInputs {
+	for _, input := range options.playbackInputs {
 		fi, err := os.Stat(input)
 		if err == nil && fi.IsDir() {
 			// Scan directory recursively
@@ -131,13 +154,10 @@ func main() {
 			artist, _ := stringutil.CleanTrackTitle(title)
 			initialQueue = append(initialQueue, playlist.PlaylistSong{Title: title, URL: absPath, Artist: artist})
 		} else if stringutil.IsURL(input) {
-			if !net.IsOnline() {
-				fmt.Fprintln(os.Stderr, ":: Error: Internet connection required to stream URL.")
-				continue
-			}
 			fmt.Printf("Resolving stream: %s...\n", input)
-			info, err := search.ResolveStreamInfo(input)
+			info, err := search.ResolveStreamInfo(context.Background(), input)
 			if err == nil && info.StreamURL != "" {
+				search.DefaultStreamCache.Set(input, info)
 				title := info.Title
 				if info.Artist != "" && !strings.Contains(title, " - ") {
 					title = info.Artist + " - " + title
@@ -147,19 +167,17 @@ func main() {
 				}
 				initialQueue = append(initialQueue, playlist.PlaylistSong{
 					Title:    title,
-					URL:      info.StreamURL,
+					URL:      input,
 					Duration: stringutil.FormatDuration(info.Duration),
 					Artist:   info.Artist,
 				})
+			} else {
+				initialQueue = append(initialQueue, playlist.PlaylistSong{Title: input, URL: input})
 			}
 		} else {
 			// Search YouTube
-			if !net.IsOnline() {
-				fmt.Fprintln(os.Stderr, ":: Error: Internet connection required to search YouTube.")
-				continue
-			}
 			fmt.Printf("Searching YouTube for: %s...\n", input)
-			hits, err := search.SearchYouTube(input, 5)
+			hits, err := search.SearchYouTube(context.Background(), input, 5)
 			if err == nil && len(hits) > 0 {
 				for _, hit := range hits {
 					initialQueue = append(initialQueue, playlist.PlaylistSong{
@@ -169,6 +187,8 @@ func main() {
 						Artist:   hit.Uploader,
 					})
 				}
+			} else if err != nil {
+				fmt.Fprintf(os.Stderr, "Search failed: %v\n", err)
 			}
 		}
 	}
@@ -176,22 +196,12 @@ func main() {
 	if len(initialQueue) > 0 {
 		app.PlayQueue = initialQueue
 		app.QueueIndex = 0
-		first := initialQueue[0]
-		app.LastPlayedPath = first.URL
-		app.CurrentLyricsTitle = first.Title
-		_ = mpvPlayer.Load(first.URL, "replace")
-		if first.Title != "" {
-			_ = mpvPlayer.SetProperty("force-media-title", first.Title)
-		}
-		_ = mpvPlayer.Play()
-		startPlayback = true
 		app.SetMode(components.ViewModePlayback)
 	}
 
 	// Discord Rich Presence client (Unix domain socket IPC)
 	discordClient := discord.NewClient("")
 	if discordClient != nil {
-		app.DiscordClient = discordClient
 		defer discordClient.Close()
 	}
 
@@ -264,21 +274,8 @@ func main() {
 		})
 	}
 
-	// If initial CLI track was supplied, broadcast domain event
-	if startPlayback && len(initialQueue) > 0 {
-		first := initialQueue[0]
-		if app.EventBus != nil {
-			app.EventBus.Publish(eventbus.EventTrackStarted, eventbus.TrackStartedEvent{
-				Title:    first.Title,
-				Artist:   first.Artist,
-				URL:      first.URL,
-				Duration: stringutil.ParseDuration(first.Duration),
-			})
-		}
-	}
-
 	// Background update check (non-blocking)
-	if !skipUpdate {
+	if !options.skipUpdate {
 		go func() {
 			if ver, err := updater.CheckUpdate(); err == nil && ver != "" {
 				p.Send(tui.UpdateDiscoveredMsg{Version: ver})
@@ -294,13 +291,8 @@ func main() {
 		p.Quit()
 	}()
 
-	if restoreSession {
-		go func() {
-			time.Sleep(80 * time.Millisecond)
-			p.Send(tui.RestoreSessionMsg{})
-		}()
-	} else if !startPlayback && len(playbackInputs) == 0 {
-		app.SetMode(components.ViewModeIntro)
+	if options.restoreSession && len(initialQueue) == 0 {
+		go p.Send(tui.RestoreSessionMsg{})
 	}
 
 	if _, err := p.Run(); err != nil {

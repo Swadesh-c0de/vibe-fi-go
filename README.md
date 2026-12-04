@@ -114,6 +114,9 @@ Run:
 vibe
 ```
 
+To upgrade an installation made with the installer, rerun the same installation command.
+Prebuilt binaries are available on the [GitHub Releases page](https://github.com/Swadesh-c0de/vibe-fi-go/releases).
+
 ---
 
 ### Controls

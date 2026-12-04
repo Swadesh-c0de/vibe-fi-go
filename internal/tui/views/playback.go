@@ -199,15 +199,8 @@ func renderLyricsBody(textW, textH int, p player.AudioPlayer, data lyrics.Lyrics
 			out[i] = stringutil.SafeRepeat(" ", leftPad) + styledText
 		}
 	} else {
-		// Plain lyrics or error
-		if data.PlainLyrics == "" || strings.Contains(strings.ToLower(data.PlainLyrics), "not found") ||
-			strings.Contains(strings.ToLower(data.PlainLyrics), "error") ||
-			strings.Contains(strings.ToLower(data.PlainLyrics), "offline") {
-
-			errMsg := data.PlainLyrics
-			if errMsg == "" {
-				errMsg = "Lyrics not found"
-			}
+		if strings.TrimSpace(data.PlainLyrics) == "" {
+			errMsg := "Lyrics not found"
 			hint := "(Press 'S' to search YouTube)"
 
 			midY := textH / 2

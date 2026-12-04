@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"vibe-fi/internal/config"
 	"vibe-fi/internal/eventbus"
-	"vibe-fi/internal/integration/discord"
 	"vibe-fi/internal/integration/mpris"
 	"vibe-fi/internal/player"
 	"vibe-fi/internal/service/library"
@@ -20,8 +20,6 @@ import (
 	"vibe-fi/internal/tui/theme"
 	"vibe-fi/internal/tui/views"
 	"vibe-fi/internal/tui/visualizer"
-	"vibe-fi/internal/utils/mem"
-	"vibe-fi/internal/utils/net"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -33,7 +31,7 @@ type AppModel struct {
 	LyricsManager   *lyrics.LyricsManager
 	Visualizer      *visualizer.Visualizer
 	MprisServer     *mpris.Server
-	DiscordClient   *discord.Client
+	PrepareStream   func(context.Context) (string, error)
 	EventBus        *eventbus.Bus
 
 	Mode          components.ViewMode
@@ -44,7 +42,12 @@ type AppModel struct {
 	StatusMessage string
 	Autoplay      bool
 
-	trimCounter int
+	renderPlayer       playerView
+	sessionTrackLoaded bool
+	requestID          uint64
+	requestCancel      context.CancelFunc
+	statusID           uint64
+	cachedPlayback     *cachedPlayback
 
 	CurrentPath  string
 	LibraryItems []library.LibraryItem
@@ -93,8 +96,12 @@ type AppModel struct {
 	PlaybackLayout views.PlaybackLayout
 
 	// In-view live filtering
-	FilterMode  bool
-	FilterQuery string
+	FilterMode     bool
+	FilterQuery    string
+	libraryFilter  filteredList[library.LibraryItem]
+	playlistFilter filteredList[playlist.Playlist]
+	songFilter     filteredList[playlist.PlaylistSong]
+	queueFilter    filteredList[playlist.PlaylistSong]
 
 	SongToMoveIndex  int
 	SongToMoveOrigin string
@@ -113,12 +120,8 @@ func NewAppModel(p player.AudioPlayer) *AppModel {
 		th = theme.GetTheme(st.Theme)
 	}
 
-	vol := st.Volume
-	if vol <= 0 {
-		vol = 100
-	}
 	if p != nil {
-		_ = p.SetVolume(vol)
+		_ = p.SetVolume(st.Volume)
 	}
 
 	pm := playlist.NewPlaylistManager()
@@ -151,65 +154,52 @@ func NewAppModel(p player.AudioPlayer) *AppModel {
 	}
 }
 
-// Init triggers initial commands and starts the 60 FPS tick loop.
+// Init triggers initial commands and starts the playback polling loop.
 func (m *AppModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.tickCmd(),
 	}
 
-	// If playback was initiated on launch (e.g. CLI track arguments),
-	// broadcast playback events, prefetch upcoming tracks, and fetch lyrics immediately.
+	// Start playback from arguments after the integrations have subscribed to events.
 	if m.Mode == components.ViewModePlayback && m.QueueIndex >= 0 && m.QueueIndex < len(m.PlayQueue) {
 		first := m.PlayQueue[m.QueueIndex]
-		m.LastPlayedPath = first.URL
-		m.CurrentLyricsTitle = first.Title
-		m.LyricsScrollOffset = 0
-		m.LyricsAutoScroll = true
-
-		durSec := stringutil.ParseDuration(first.Duration)
-		artistHint := first.Artist
-
-		if m.EventBus != nil {
-			m.EventBus.Publish(eventbus.EventTrackStarted, eventbus.TrackStartedEvent{
-				Title:    first.Title,
-				Artist:   artistHint,
-				URL:      first.URL,
-				Duration: durSec,
-				Playlist: m.PlayingPlaylistName,
-			})
-			m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{
-				State: eventbus.StatePlaying,
-			})
-		}
-
-		m.saveCurrentState()
-		m.prefetchUpcomingTracks()
-		cmds = append(cmds, m.fetchLyricsCmd(first.Title, first.URL, durSec, artistHint))
+		cmds = append(cmds, m.StartTrackPlayback(first.Title, first.URL, first.Duration, first.Artist))
 	}
 
 	return tea.Batch(cmds...)
 }
 
 func (m *AppModel) tickCmd() tea.Cmd {
-	return tea.Tick(16*time.Millisecond, func(t time.Time) tea.Msg {
+	interval := 150 * time.Millisecond
+	if m.Mode == components.ViewModePlayback &&
+		(m.LyricsLoading || (m.PlaybackLayout != views.LayoutFullLyrics &&
+			(m.Player.IsPlaying() || m.Player.IsLoading() || m.Player.IsBuffering()))) {
+		interval = 16 * time.Millisecond
+	}
+	return tea.Tick(interval, func(t time.Time) tea.Msg {
 		return TickMsg(t)
 	})
 }
 
 func (m *AppModel) statusClearCmd() tea.Cmd {
+	id := m.statusID
 	return tea.Tick(3*time.Second, func(t time.Time) tea.Msg {
-		return ClearStatusMsg{}
+		return ClearStatusMsg{ID: id}
 	})
 }
 
 // ShowStatus displays a temporary alert for 3 seconds.
 func (m *AppModel) ShowStatus(msg string) tea.Cmd {
+	m.statusID++
 	m.StatusMessage = msg
 	return m.statusClearCmd()
 }
 
 // SetMode switches active view and resets selection.
 func (m *AppModel) SetMode(newMode components.ViewMode) {
+	if newMode != m.Mode {
+		m.cancelRequest()
+	}
 	m.Mode = newMode
 	m.SelectionIndex = 0
 	m.ScrollOffset = 0
@@ -246,38 +236,47 @@ func (m *AppModel) currentTrackForPlaylist() (playlist.PlaylistSong, bool) {
 	return playlist.PlaylistSong{}, false
 }
 
+func (m *AppModel) savePreferences() {
+	m.persistState(false)
+}
+
 func (m *AppModel) saveCurrentState() {
-	var pos float64
-	vol := 100
+	m.persistState(m.sessionTrackLoaded)
+}
+
+func (m *AppModel) persistState(saveTrack bool) {
+	volume := config.DefaultState().Volume
+	var position float64
 	if m.Player != nil {
-		pos = m.Player.Position()
-		vol = m.Player.Volume()
-		if vol <= 0 {
-			vol = 100
+		volume = m.Player.Volume()
+		if saveTrack {
+			position = m.Player.Position()
 		}
 	}
-	themeName := config.DefaultTheme
-	if m.Theme.Name != "" {
-		themeName = m.Theme.Name
+	themeName := m.Theme.Name
+	if themeName == "" {
+		themeName = config.DefaultTheme
 	}
-	st := config.SessionState{
-		Path:       m.LastPlayedPath,
-		Title:      m.CurrentLyricsTitle,
-		Position:   pos,
-		Volume:     vol,
-		Index:      m.QueueIndex,
-		Theme:      themeName,
-		Visualizer: 0,
-		Autoplay:   m.Autoplay,
-	}
-	if m.IsPlayingFromPlaylist {
-		st.Playlist = m.PlayingPlaylistName
-	}
-	_ = config.SaveState(st)
+	_ = config.UpdateState(func(st *config.SessionState) {
+		st.Volume = volume
+		st.Theme = themeName
+		st.Autoplay = m.Autoplay
+		if saveTrack {
+			st.Path = m.LastPlayedPath
+			st.Title = m.CurrentLyricsTitle
+			st.Position = position
+			st.Index = m.QueueIndex
+			st.Playlist = ""
+			if m.IsPlayingFromPlaylist {
+				st.Playlist = m.PlayingPlaylistName
+			}
+		}
+	})
 }
 
 // LoadState restores saved session settings.
 func (m *AppModel) LoadState() tea.Cmd {
+	m.cancelRequest()
 	st, err := config.LoadState()
 	if err != nil {
 		return m.ShowStatus("No saved session found.")
@@ -288,51 +287,56 @@ func (m *AppModel) LoadState() tea.Cmd {
 		m.Styles = theme.MakeStyles(m.Theme)
 	}
 	m.Autoplay = st.Autoplay
-	vol := st.Volume
-	if vol <= 0 {
-		vol = 100
-	}
 	if m.Player != nil {
-		_ = m.Player.SetVolume(vol)
+		_ = m.Player.SetVolume(st.Volume)
 	}
 
-	if st.Path != "" {
-		if stringutil.IsURL(st.Path) && !net.IsOnline() {
-			return m.ShowStatus("Network unavailable: cannot resume online track.")
-		}
+	if st.Path == "" {
+		return m.ShowStatus("No previous track found in session.")
+	}
+	return m.withStreamHelper(st.Path, func() tea.Cmd { return m.restoreTrack(st) })
+}
 
-		m.LastPlayedPath = st.Path
-		m.CurrentLyricsTitle = st.Title
-		m.QueueIndex = st.Index
-
-		if st.Playlist != "" {
-			m.IsPlayingFromPlaylist = true
-			m.PlayingPlaylistName = st.Playlist
-			m.PlayQueue = m.PlaylistManager.GetPlaylistSongs(st.Playlist)
-		}
-
-		if st.Position > 0 {
-			_ = m.Player.SetProperty("start", fmt.Sprintf("%.2f", st.Position))
-		}
-		_ = m.Player.Load(st.Path, "replace")
-		_ = m.Player.SetProperty("start", "0")
-		if st.Title != "" {
-			_ = m.Player.SetProperty("force-media-title", st.Title)
-		}
-		_ = m.Player.Play()
-
-		if m.EventBus != nil {
-			m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StatePlaying})
-		}
-
-		m.SetMode(components.ViewModePlayback)
-		cmd1 := m.ShowStatus("Resuming session...")
-		durSec := stringutil.ParseDuration("")
-		cmd2 := m.fetchLyricsCmd(st.Title, st.Path, durSec, "")
-		return tea.Batch(cmd1, cmd2)
+func (m *AppModel) restoreTrack(st config.SessionState) tea.Cmd {
+	if err := m.loadTrack(st.Title, st.Path, st.Position); err != nil {
+		return m.ShowStatus("Resume failed: " + err.Error())
 	}
 
-	return m.ShowStatus("No previous track found in session.")
+	m.sessionTrackLoaded = true
+	m.LastPlayedPath = st.Path
+	m.CurrentLyricsTitle = st.Title
+	m.LyricsScrollOffset = 0
+	m.LyricsAutoScroll = true
+	song := playlist.PlaylistSong{Title: st.Title, URL: st.Path}
+	m.PlayQueue = []playlist.PlaylistSong{song}
+	m.QueueIndex = 0
+	m.IsPlayingFromPlaylist = false
+	m.PlayingPlaylistName = ""
+	if st.Playlist != "" {
+		queue := m.PlaylistManager.GetPlaylistSongs(st.Playlist)
+		// The playlist may have been reordered or edited since this session.
+		for i, entry := range queue {
+			if entry.URL == st.Path {
+				m.PlayQueue = queue
+				m.QueueIndex = i
+				m.IsPlayingFromPlaylist = true
+				m.PlayingPlaylistName = st.Playlist
+				song = entry
+				break
+			}
+		}
+	}
+
+	duration := stringutil.ParseDuration(song.Duration)
+	if m.EventBus != nil {
+		m.EventBus.Publish(eventbus.EventTrackStarted, eventbus.TrackStartedEvent{
+			Title: st.Title, Artist: song.Artist, URL: st.Path, Duration: duration, Playlist: m.PlayingPlaylistName,
+		})
+		m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StatePlaying})
+	}
+	m.SetMode(components.ViewModePlayback)
+	m.prefetchUpcomingTracks()
+	return tea.Batch(m.ShowStatus("Resuming session..."), m.fetchLyricsCmd(st.Title, st.Path, duration, song.Artist))
 }
 
 // Update processes incoming messages and keyboard events.
@@ -348,17 +352,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.Quitting {
 			return m, nil
 		}
-		m.trimCounter++
-		if m.trimCounter >= 300 {
-			m.trimCounter = 0
-			mem.PeriodicTrim()
+		for _, event := range m.Player.PollEvents() {
+			if event.Type == player.EventFileLoaded || event.Type == player.EventStartFile {
+				m.renderPlayer.metadataUntil = time.Time{}
+			}
 		}
 
-		// Poll libmpv events
-		m.Player.PollEvents()
-
 		// Background prefetch next track in queue as current track nears completion (>75% or <25s remaining)
-		if m.Player.IsPlaying() {
+		if len(m.PlayQueue) > 1 && m.Player.IsPlaying() {
 			pos := m.Player.Position()
 			dur := m.Player.Duration()
 			if dur > 0 && (dur-pos < 25 || pos/dur > 0.75) {
@@ -379,6 +380,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.Player.ConsumePlaybackError() {
+			if m.retryCachedPlayback() {
+				return m, tea.Batch(m.ShowStatus("Retrying from the source URL..."), m.tickCmd())
+			}
 			if m.EventBus != nil {
 				m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StateStopped})
 			}
@@ -394,7 +398,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.tickCmd()
 
 	case ClearStatusMsg:
-		m.StatusMessage = ""
+		if msg.ID == m.statusID {
+			m.StatusMessage = ""
+		}
 		return m, nil
 
 	case LyricsFetchedMsg:
@@ -405,6 +411,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case SearchResultsMsg:
+		if !m.finishRequest(msg.RequestID) {
+			return m, nil
+		}
 		if msg.Err != nil {
 			return m, m.ShowStatus("Search failed: " + msg.Err.Error())
 		}
@@ -413,7 +422,13 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case StreamResolvedMsg:
-		if msg.Err != nil || msg.Info.StreamURL == "" {
+		if !m.finishRequest(msg.RequestID) {
+			return m, nil
+		}
+		if msg.Err != nil {
+			return m, m.ShowStatus(msg.Err.Error())
+		}
+		if msg.Info.StreamURL == "" {
 			return m, m.ShowStatus("Failed to resolve stream URL.")
 		}
 		displayTitle := msg.Info.Title
@@ -425,13 +440,27 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.IsPlayingFromPlaylist = false
 		m.PlayingPlaylistName = ""
+		song := playlist.PlaylistSong{
+			Title: displayTitle, URL: msg.URL, Duration: stringutil.FormatDuration(msg.Info.Duration), Artist: msg.Info.Artist,
+		}
+		m.PlayQueue = []playlist.PlaylistSong{song}
+		m.QueueIndex = 0
 		m.SetMode(components.ViewModePlayback)
 		statusCmd := m.ShowStatus("Playing: " + displayTitle)
-		playCmd := m.StartTrackPlayback(displayTitle, msg.Info.StreamURL, stringutil.FormatDuration(msg.Info.Duration), msg.Info.Artist)
+		playCmd := m.StartTrackPlayback(song.Title, song.URL, song.Duration, song.Artist)
 		return m, tea.Batch(statusCmd, playCmd)
 
+	case streamHelperReadyMsg:
+		if !m.finishRequest(msg.requestID) {
+			return m, nil
+		}
+		if msg.err != nil {
+			return m, m.ShowStatus(msg.err.Error())
+		}
+		return m, msg.play()
+
 	case UpdateDiscoveredMsg:
-		return m, m.ShowStatus(fmt.Sprintf("Update %s available! Run vibe --update to upgrade.", msg.Version))
+		return m, m.ShowStatus(fmt.Sprintf("Update %s available. Rerun the installer or see GitHub Releases.", msg.Version))
 
 	case StatusMsg:
 		return m, m.ShowStatus(msg.Message)
@@ -510,9 +539,6 @@ func (m *AppModel) handleConfirmQuitKey(msg tea.KeyMsg) tea.Cmd {
 			if m.EventBus != nil {
 				m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StateStopped})
 			}
-			if m.DiscordClient != nil {
-				m.DiscordClient.Close()
-			}
 			m.Quitting = true
 			return tea.Quit
 		}
@@ -524,9 +550,6 @@ func (m *AppModel) handleConfirmQuitKey(msg tea.KeyMsg) tea.Cmd {
 		_ = m.Player.Stop()
 		if m.EventBus != nil {
 			m.EventBus.Publish(eventbus.EventPlaybackStateChanged, eventbus.PlaybackStateChangedEvent{State: eventbus.StateStopped})
-		}
-		if m.DiscordClient != nil {
-			m.DiscordClient.Close()
 		}
 		m.Quitting = true
 		return tea.Quit
@@ -578,7 +601,7 @@ func (m *AppModel) handleInputPromptKey(msg tea.KeyMsg) tea.Cmd {
 		}
 	case "backspace":
 		if len(m.InputPromptText) > 0 {
-			m.InputPromptText = m.InputPromptText[:len(m.InputPromptText)-1]
+			m.InputPromptText = stringutil.TrimLastRune(m.InputPromptText)
 		}
 	default:
 		if len(msg.Runes) > 0 {
@@ -590,6 +613,8 @@ func (m *AppModel) handleInputPromptKey(msg tea.KeyMsg) tea.Cmd {
 
 // View computes the final terminal display frame.
 func (m *AppModel) View() string {
+	m.renderPlayer.nextFrame(m.Player)
+	viewPlayer := &m.renderPlayer
 	if m.Width == 0 || m.Height == 0 {
 		return ""
 	}
@@ -649,7 +674,7 @@ func (m *AppModel) View() string {
 			ScrollOffset:  m.LyricsScrollOffset,
 			AutoScroll:    m.LyricsAutoScroll,
 		}
-		mainView = views.RenderPlaybackState(m.Width, mainH, &pbState, m.Player, m.Visualizer, m.Styles)
+		mainView = views.RenderPlaybackState(m.Width, mainH, &pbState, viewPlayer, m.Visualizer, m.Styles)
 		m.LyricsScrollOffset = pbState.ScrollOffset
 		m.LyricsAutoScroll = pbState.AutoScroll
 
@@ -703,7 +728,7 @@ func (m *AppModel) View() string {
 	case components.ViewModeQueue:
 		queueState := views.QueueViewState{
 			Queue:         m.getFilteredQueue(),
-			QueueIndex:    m.QueueIndex,
+			QueueIndex:    m.visibleQueueIndex(),
 			SelectedIndex: m.SelectionIndex,
 			ScrollOffset:  m.ScrollOffset,
 			FilterQuery:   m.FilterQuery,
@@ -713,12 +738,12 @@ func (m *AppModel) View() string {
 	case components.ViewModeLyrics:
 		var newOffset int
 		var newAutoScroll bool
-		mainView, newOffset, newAutoScroll = views.RenderFullscreenLyricsView(m.Width, mainH, m.Player, m.LyricsData, m.LyricsLoading, m.AnimFrame, m.LyricsScrollOffset, m.LyricsAutoScroll, m.Styles)
+		mainView, newOffset, newAutoScroll = views.RenderFullscreenLyricsView(m.Width, mainH, viewPlayer, m.LyricsData, m.LyricsLoading, m.AnimFrame, m.LyricsScrollOffset, m.LyricsAutoScroll, m.Styles)
 		m.LyricsScrollOffset = newOffset
 		m.LyricsAutoScroll = newAutoScroll
 	}
 
-	statusBar := components.RenderStatusBar(m.Width, m.Player, m.Styles)
+	statusBar := components.RenderStatusBar(m.Width, viewPlayer, m.Styles)
 	helpBar := components.RenderHelpBar(m.Width, m.Mode, m.StatusMessage, m.Autoplay, m.Styles)
 
 	return mainView + "\n" + statusBar + "\n" + helpBar
@@ -743,60 +768,3 @@ func (m *AppModel) prefetchUpcomingTracks() {
 		}
 	}
 }
-
-func (m *AppModel) getFilteredLibraryItems() []library.LibraryItem {
-	if m.FilterQuery == "" {
-		return m.LibraryItems
-	}
-	q := strings.ToLower(m.FilterQuery)
-	var filtered []library.LibraryItem
-	for _, it := range m.LibraryItems {
-		if strings.Contains(strings.ToLower(it.Name), q) {
-			filtered = append(filtered, it)
-		}
-	}
-	return filtered
-}
-
-func (m *AppModel) getFilteredPlaylists() []playlist.Playlist {
-	if m.FilterQuery == "" {
-		return m.Playlists
-	}
-	q := strings.ToLower(m.FilterQuery)
-	var filtered []playlist.Playlist
-	for _, p := range m.Playlists {
-		if strings.Contains(strings.ToLower(p.Name), q) {
-			filtered = append(filtered, p)
-		}
-	}
-	return filtered
-}
-
-func (m *AppModel) getFilteredPlaylistSongs() []playlist.PlaylistSong {
-	if m.FilterQuery == "" {
-		return m.PlaylistSongs
-	}
-	q := strings.ToLower(m.FilterQuery)
-	var filtered []playlist.PlaylistSong
-	for _, s := range m.PlaylistSongs {
-		if strings.Contains(strings.ToLower(s.Title), q) {
-			filtered = append(filtered, s)
-		}
-	}
-	return filtered
-}
-
-func (m *AppModel) getFilteredQueue() []playlist.PlaylistSong {
-	if m.FilterQuery == "" {
-		return m.PlayQueue
-	}
-	q := strings.ToLower(m.FilterQuery)
-	var filtered []playlist.PlaylistSong
-	for _, s := range m.PlayQueue {
-		if strings.Contains(strings.ToLower(s.Title), q) {
-			filtered = append(filtered, s)
-		}
-	}
-	return filtered
-}
-

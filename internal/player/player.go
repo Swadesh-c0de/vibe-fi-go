@@ -31,6 +31,7 @@ type PlayerEvent struct {
 // AudioPlayer defines the interface for audio playback and analysis.
 type AudioPlayer interface {
 	Load(path string, mode string) error
+	LoadAt(path string, mode string, position float64) error
 	Play() error
 	Pause() error
 	TogglePause() error

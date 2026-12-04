@@ -45,12 +45,6 @@ func StartServer(p player.AudioPlayer, prog *tea.Program) *Server {
 		return nil
 	}
 
-	reply, err := conn.RequestName("org.mpris.MediaPlayer2.vibe_fi", dbus.NameFlagDoNotQueue)
-	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
-		_ = conn.Close()
-		return nil
-	}
-
 	srv := &Server{
 		conn:    conn,
 		program: prog,
@@ -60,10 +54,16 @@ func StartServer(p player.AudioPlayer, prog *tea.Program) *Server {
 	root := &RootInterface{srv: srv}
 	playerIface := &PlayerInterface{srv: srv}
 
-	_ = conn.Export(root, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2")
-	_ = conn.ExportWithMap(playerIface, map[string]string{
+	if err := conn.Export(root, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2"); err != nil {
+		_ = conn.Close()
+		return nil
+	}
+	if err := conn.ExportWithMap(playerIface, map[string]string{
 		"MprisSeek": "Seek",
-	}, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player")
+	}, "/org/mpris/MediaPlayer2", playerInterfaceName); err != nil {
+		_ = conn.Close()
+		return nil
+	}
 
 	// Export standard org.freedesktop.DBus.Properties interface
 	propsMap := prop.Map{
@@ -77,12 +77,12 @@ func StartServer(p player.AudioPlayer, prog *tea.Program) *Server {
 			"SupportedUriSchemes": {Value: []string{"file", "http", "https"}, Emit: prop.EmitConst},
 			"SupportedMimeTypes":  {Value: []string{"audio/mpeg", "audio/flac", "audio/ogg", "audio/wav"}, Emit: prop.EmitConst},
 		},
-		"org.mpris.MediaPlayer2.Player": {
-			"PlaybackStatus": {Value: "Stopped", Emit: prop.EmitTrue},
+		playerInterfaceName: {
+			"PlaybackStatus": {Value: "Stopped", Writable: true, Emit: prop.EmitTrue},
 			"LoopStatus":     {Value: "None", Emit: prop.EmitTrue},
 			"Rate":           {Value: 1.0, Emit: prop.EmitFalse},
 			"Shuffle":        {Value: false, Emit: prop.EmitTrue},
-			"Metadata":       {Value: map[string]dbus.Variant{}, Emit: prop.EmitTrue},
+			"Metadata":       {Value: map[string]dbus.Variant{}, Writable: true, Emit: prop.EmitTrue},
 			"Volume": {
 				Value:    1.0,
 				Writable: true,
@@ -107,11 +107,59 @@ func StartServer(p player.AudioPlayer, prog *tea.Program) *Server {
 	}
 
 	props, err := prop.Export(conn, "/org/mpris/MediaPlayer2", propsMap)
-	if err == nil {
-		srv.props = props
+	if err != nil {
+		_ = conn.Close()
+		return nil
 	}
+	srv.props = props
 
+	// Position is read directly from the player on each D-Bus read. The
+	// property table still owns static properties and change notifications.
+	properties := &playerProperties{Properties: props, player: playerIface}
+	if err := conn.ExportMethodTable(map[string]any{
+		"Get": properties.Get, "GetAll": properties.GetAll, "Set": properties.Set,
+	}, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties"); err != nil {
+		_ = conn.Close()
+		return nil
+	}
+	reply, err := conn.RequestName("org.mpris.MediaPlayer2.vibe_fi", dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		_ = conn.Close()
+		return nil
+	}
 	return srv
+}
+
+const playerInterfaceName = "org.mpris.MediaPlayer2.Player"
+
+type playerProperties struct {
+	*prop.Properties
+	player *PlayerInterface
+}
+
+func (p *playerProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+	if iface == playerInterfaceName && name == "Position" {
+		position, err := p.player.Position()
+		return dbus.MakeVariant(position), err
+	}
+	return p.Properties.Get(iface, name)
+}
+
+func (p *playerProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	values, err := p.Properties.GetAll(iface)
+	if err != nil || iface != playerInterfaceName {
+		return values, err
+	}
+	values["Position"], err = p.Get(iface, "Position")
+	return values, err
+}
+
+func (p *playerProperties) Set(iface, name string, value dbus.Variant) *dbus.Error {
+	// The server updates these entries through prop.Properties.Set internally.
+	if iface == playerInterfaceName && (name == "PlaybackStatus" || name == "Metadata") {
+		return prop.ErrReadOnly
+	}
+	return p.Properties.Set(iface, name, value)
 }
 
 // Stop cleanly unregisters D-Bus name and closes connection.
@@ -135,7 +183,7 @@ func (s *Server) EmitPlaybackStatus(status string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.props.Set("org.mpris.MediaPlayer2.Player", "PlaybackStatus", dbus.MakeVariant(status))
+	_ = s.props.Set(playerInterfaceName, "PlaybackStatus", dbus.MakeVariant(status))
 }
 
 // EmitTrack updates Metadata property and emits PropertiesChanged signal to desktop notifications.
@@ -162,7 +210,7 @@ func (s *Server) EmitTrack(title, artist string, durSec float64) {
 		meta["xesam:artist"] = dbus.MakeVariant([]string{artist})
 	}
 
-	_ = s.props.Set("org.mpris.MediaPlayer2.Player", "Metadata", dbus.MakeVariant(meta))
+	_ = s.props.Set(playerInterfaceName, "Metadata", dbus.MakeVariant(meta))
 }
 
 // EmitVolume updates Volume property and emits PropertiesChanged signal.
@@ -174,16 +222,19 @@ func (s *Server) EmitVolume(volPercent int) {
 	defer s.mu.Unlock()
 
 	vol := float64(volPercent) / 100.0
-	_ = s.props.Set("org.mpris.MediaPlayer2.Player", "Volume", dbus.MakeVariant(vol))
+	_ = s.props.Set(playerInterfaceName, "Volume", dbus.MakeVariant(vol))
 }
 
 // EmitSeeked emits the org.mpris.MediaPlayer2.Player.Seeked signal.
 func (s *Server) EmitSeeked(posMicrosec int64) {
-	if s == nil || s.conn == nil {
+	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.conn == nil {
+		return
+	}
 
 	_ = s.conn.Emit("/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Seeked", posMicrosec)
 }
@@ -204,13 +255,15 @@ func (r *RootInterface) Quit() *dbus.Error {
 	return nil
 }
 
-func (r *RootInterface) CanQuit() (bool, *dbus.Error)           { return true, nil }
-func (r *RootInterface) Fullscreen() (bool, *dbus.Error)        { return false, nil }
-func (r *RootInterface) SetFullscreen(bool) *dbus.Error         { return nil }
-func (r *RootInterface) CanSetFullscreen() (bool, *dbus.Error)  { return false, nil }
-func (r *RootInterface) CanRaise() (bool, *dbus.Error)          { return false, nil }
-func (r *RootInterface) HasTrackList() (bool, *dbus.Error)      { return false, nil }
-func (r *RootInterface) Identity() (string, *dbus.Error)        { return "Vibe-Fi (" + config.Version + ")", nil }
+func (r *RootInterface) CanQuit() (bool, *dbus.Error)          { return true, nil }
+func (r *RootInterface) Fullscreen() (bool, *dbus.Error)       { return false, nil }
+func (r *RootInterface) SetFullscreen(bool) *dbus.Error        { return nil }
+func (r *RootInterface) CanSetFullscreen() (bool, *dbus.Error) { return false, nil }
+func (r *RootInterface) CanRaise() (bool, *dbus.Error)         { return false, nil }
+func (r *RootInterface) HasTrackList() (bool, *dbus.Error)     { return false, nil }
+func (r *RootInterface) Identity() (string, *dbus.Error) {
+	return "Vibe-Fi (" + config.Version + ")", nil
+}
 func (r *RootInterface) SupportedUriSchemes() ([]string, *dbus.Error) {
 	return []string{"file", "http", "https"}, nil
 }
@@ -363,9 +416,9 @@ func (p *PlayerInterface) Position() (int64, *dbus.Error) {
 	return pos, nil
 }
 
-func (p *PlayerInterface) CanControl() (bool, *dbus.Error)     { return true, nil }
-func (p *PlayerInterface) CanPlay() (bool, *dbus.Error)        { return true, nil }
-func (p *PlayerInterface) CanPause() (bool, *dbus.Error)       { return true, nil }
-func (p *PlayerInterface) CanSeek() (bool, *dbus.Error)        { return true, nil }
-func (p *PlayerInterface) CanGoNext() (bool, *dbus.Error)      { return true, nil }
-func (p *PlayerInterface) CanGoPrevious() (bool, *dbus.Error)  { return true, nil }
+func (p *PlayerInterface) CanControl() (bool, *dbus.Error)    { return true, nil }
+func (p *PlayerInterface) CanPlay() (bool, *dbus.Error)       { return true, nil }
+func (p *PlayerInterface) CanPause() (bool, *dbus.Error)      { return true, nil }
+func (p *PlayerInterface) CanSeek() (bool, *dbus.Error)       { return true, nil }
+func (p *PlayerInterface) CanGoNext() (bool, *dbus.Error)     { return true, nil }
+func (p *PlayerInterface) CanGoPrevious() (bool, *dbus.Error) { return true, nil }

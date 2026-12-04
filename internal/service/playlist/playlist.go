@@ -3,13 +3,17 @@ package playlist
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"vibe-fi/internal/config"
+	"vibe-fi/internal/utils/atomicfile"
+	"vibe-fi/internal/utils/filelock"
 	"vibe-fi/internal/utils/stringutil"
 )
 
@@ -28,9 +32,8 @@ type Playlist struct {
 	SongCount int
 }
 
-// PlaylistManager provides thread-safe CRUD for text playlists.
+// PlaylistManager reads and updates playlists in one directory.
 type PlaylistManager struct {
-	mu           sync.RWMutex
 	playlistsDir string
 }
 
@@ -102,9 +105,15 @@ func ParsePlaylistLine(line string) (PlaylistSong, bool) {
 
 // ListPlaylists lists all available playlists with their song counts.
 func (m *PlaylistManager) ListPlaylists() []Playlist {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	var lists []Playlist
+	_ = filelock.Shared(m.lockPath(), func() error {
+		lists = m.listPlaylists()
+		return nil
+	})
+	return lists
+}
 
+func (m *PlaylistManager) listPlaylists() []Playlist {
 	var result []Playlist
 	entries, err := os.ReadDir(m.playlistsDir)
 	if err != nil {
@@ -198,179 +207,235 @@ func (m *PlaylistManager) countSongs(path string) int {
 
 // GetPlaylistSongs loads all songs from a playlist.
 func (m *PlaylistManager) GetPlaylistSongs(name string) []PlaylistSong {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	return m.getPlaylistSongsLocked(name)
+	var songs []PlaylistSong
+	_ = filelock.Shared(m.lockPath(), func() error {
+		_, songs, _ = m.readPlaylist(name)
+		return nil
+	})
+	return songs
 }
 
-func (m *PlaylistManager) getPlaylistSongsLocked(name string) []PlaylistSong {
-	var songs []PlaylistSong
-	pPath := m.playlistPath(name)
-	f, err := os.Open(pPath)
-	if err != nil {
-		// Fallback to .json if .txt does not exist
+type jsonPlaylist struct {
+	Name  string         `json:"name,omitempty"`
+	Songs []PlaylistSong `json:"songs"`
+}
+
+func (m *PlaylistManager) readPlaylist(name string) (string, []PlaylistSong, error) {
+	path := m.playlistPath(name)
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		jsonPath := m.jsonPlaylistPath(name)
-		data, jerr := os.ReadFile(jsonPath)
-		if jerr == nil {
-			var pj struct {
-				Songs []struct {
-					Title    string `json:"title"`
-					URL      string `json:"url"`
-					Duration string `json:"duration"`
-				} `json:"songs"`
-			}
-			if err := json.Unmarshal(data, &pj); err == nil {
-				for _, s := range pj.Songs {
-					dur := s.Duration
-					if dur == "" {
-						dur = "--:--"
-					}
-					songs = append(songs, PlaylistSong{
-						Title:    stringutil.SanitizeText(s.Title),
-						URL:      s.URL,
-						Duration: dur,
-					})
-				}
+		data, err := os.ReadFile(jsonPath)
+		if err != nil {
+			return path, nil, err
+		}
+		var legacy jsonPlaylist
+		if err := json.Unmarshal(data, &legacy); err != nil {
+			return jsonPath, nil, err
+		}
+		for i := range legacy.Songs {
+			song := &legacy.Songs[i]
+			song.Title = stringutil.SanitizeText(song.Title)
+			if song.Duration == "" {
+				song.Duration = "--:--"
 			}
 		}
-		return songs
+		return jsonPath, legacy.Songs, nil
+	}
+	if err != nil {
+		return path, nil, err
 	}
 	defer f.Close()
 
+	var songs []PlaylistSong
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		if song, ok := ParsePlaylistLine(scanner.Text()); ok {
 			songs = append(songs, song)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return songs
+	return path, songs, scanner.Err()
+}
+
+func writePlaylist(path string, songs []PlaylistSong) error {
+	return atomicfile.Write(path, 0644, func(w io.Writer) error {
+		if filepath.Ext(path) == ".json" {
+			if songs == nil {
+				songs = []PlaylistSong{}
+			}
+			name := strings.TrimSuffix(filepath.Base(path), ".json")
+			return json.NewEncoder(w).Encode(jsonPlaylist{Name: name, Songs: songs})
+		}
+
+		buffer := bufio.NewWriter(w)
+		lineBreaks := strings.NewReplacer("\r", " ", "\n", " ")
+		for _, song := range songs {
+			if strings.ContainsAny(song.URL, "|\r\n") || strings.ContainsAny(song.Duration, "|\r\n") {
+				return fmt.Errorf("track %q cannot be stored in a text playlist", song.Title)
+			}
+			title := lineBreaks.Replace(song.Title)
+			duration := song.Duration
+			if duration == "" {
+				duration = "--:--"
+			}
+			if _, err := fmt.Fprintf(buffer, "%s|%s|%s\n", title, song.URL, duration); err != nil {
+				return err
+			}
+		}
+		return buffer.Flush()
+	})
+}
+
+func (m *PlaylistManager) lockPath() string {
+	return filepath.Join(m.playlistsDir, ".playlists.lock")
+}
+
+func (m *PlaylistManager) edit(update func() error) error {
+	return filelock.Exclusive(m.lockPath(), update)
+}
+
+func (m *PlaylistManager) checkNameAvailable(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("playlist name cannot be empty")
 	}
-	return songs
+	for _, path := range []string{m.playlistPath(name), m.jsonPlaylistPath(name)} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("playlist %q already exists", name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // CreatePlaylist creates an empty playlist file.
 func (m *PlaylistManager) CreatePlaylist(name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	return m.edit(func() error {
+		name = strings.TrimSpace(name)
+		if err := m.checkNameAvailable(name); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(m.playlistPath(name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
+}
 
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("playlist name cannot be empty")
-	}
-	pPath := m.playlistPath(name)
-	if _, err := os.Stat(pPath); err == nil {
-		return fmt.Errorf("playlist already exists")
-	}
+// DeletePlaylist deletes both playlist formats when present.
+func (m *PlaylistManager) DeletePlaylist(name string) error {
+	return m.edit(func() error {
+		jsonErr := os.Remove(m.jsonPlaylistPath(name))
+		if jsonErr != nil && !errors.Is(jsonErr, fs.ErrNotExist) {
+			return jsonErr
+		}
+		txtErr := os.Remove(m.playlistPath(name))
+		if jsonErr == nil && errors.Is(txtErr, fs.ErrNotExist) {
+			return nil
+		}
+		return txtErr
+	})
+}
 
-	f, err := os.Create(pPath)
-	if err != nil {
+// RenamePlaylist preserves the existing format and rejects destination collisions.
+func (m *PlaylistManager) RenamePlaylist(oldName, newName string) error {
+	return m.edit(func() error {
+		newName = strings.TrimSpace(newName)
+		if m.playlistPath(oldName) == m.playlistPath(newName) {
+			return nil
+		}
+		if err := m.checkNameAvailable(newName); err != nil {
+			return err
+		}
+
+		oldPaths := []string{m.playlistPath(oldName), m.jsonPlaylistPath(oldName)}
+		newPaths := []string{m.playlistPath(newName), m.jsonPlaylistPath(newName)}
+		var renamed []int
+		for i, oldPath := range oldPaths {
+			// A hard link reserves the destination without overwriting an existing file.
+			err := os.Link(oldPath, newPaths[i])
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err == nil {
+				err = os.Remove(oldPath)
+				if err != nil {
+					err = errors.Join(err, os.Remove(newPaths[i]))
+				}
+			}
+			if err != nil {
+				for _, j := range renamed {
+					err = errors.Join(err, os.Rename(newPaths[j], oldPaths[j]))
+				}
+				return err
+			}
+			renamed = append(renamed, i)
+		}
+		if len(renamed) == 0 {
+			return fs.ErrNotExist
+		}
+		return nil
+	})
+}
+
+// AddSongToPlaylist adds a track, keeping the active file format.
+func (m *PlaylistManager) AddSongToPlaylist(playlistName string, song PlaylistSong) error {
+	return m.edit(func() error {
+		return m.addSongLocked(playlistName, song)
+	})
+}
+
+func (m *PlaylistManager) addSongLocked(name string, song PlaylistSong) error {
+	path, songs, err := m.readPlaylist(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	f.Close()
-	return nil
-}
-
-// DeletePlaylist deletes a playlist file (.txt and .json fallback).
-func (m *PlaylistManager) DeletePlaylist(name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	txtErr := os.Remove(m.playlistPath(name))
-	jsonErr := os.Remove(m.jsonPlaylistPath(name))
-	if txtErr != nil && jsonErr != nil {
-		return txtErr
-	}
-	return nil
-}
-
-// RenamePlaylist renames a playlist file.
-func (m *PlaylistManager) RenamePlaylist(oldName, newName string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	oldTxt := m.playlistPath(oldName)
-	newTxt := m.playlistPath(newName)
-	txtErr := os.Rename(oldTxt, newTxt)
-
-	oldJSON := m.jsonPlaylistPath(oldName)
-	newJSON := m.jsonPlaylistPath(newName)
-	_ = os.Rename(oldJSON, newJSON)
-
-	return txtErr
-}
-
-// AddSongToPlaylist appends a song to a playlist, checking for duplicates.
-func (m *PlaylistManager) AddSongToPlaylist(playlistName string, song PlaylistSong) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	current := m.getPlaylistSongsLocked(playlistName)
-	for _, s := range current {
-		if s.URL == song.URL {
-			return nil // Avoid duplicate URLs
+	for _, existing := range songs {
+		if existing.URL == song.URL {
+			return nil
 		}
 	}
-
-	pPath := m.playlistPath(playlistName)
-	f, err := os.OpenFile(pPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	dur := song.Duration
-	if dur == "" {
-		dur = "--:--"
-	}
-	line := fmt.Sprintf("%s|%s|%s\n", song.Title, song.URL, dur)
-	_, err = f.WriteString(line)
-	return err
+	return writePlaylist(path, append(songs, song))
 }
 
 // RemoveSongFromPlaylist deletes a song at a given index.
-func (m *PlaylistManager) RemoveSongFromPlaylist(playlistName string, index int) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	songs := m.getPlaylistSongsLocked(playlistName)
-	if index < 0 || index >= len(songs) {
-		return fmt.Errorf("index out of range")
-	}
-
-	songs = append(songs[:index], songs[index+1:]...)
-
-	pPath := m.playlistPath(playlistName)
-	f, err := os.Create(pPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := bufio.NewWriter(f)
-	for _, s := range songs {
-		dur := s.Duration
-		if dur == "" {
-			dur = "--:--"
+func (m *PlaylistManager) RemoveSongFromPlaylist(name string, index int) error {
+	return m.edit(func() error {
+		path, songs, err := m.readPlaylist(name)
+		if err != nil {
+			return err
 		}
-		w.WriteString(fmt.Sprintf("%s|%s|%s\n", s.Title, s.URL, dur))
-	}
-	return w.Flush()
+		return removeSong(path, songs, index)
+	})
 }
 
-// MoveSong moves a song from src playlist to dest playlist.
-func (m *PlaylistManager) MoveSong(srcPlaylist string, srcIndex int, destPlaylist string) error {
-	songs := m.GetPlaylistSongs(srcPlaylist)
-	if srcIndex < 0 || srcIndex >= len(songs) {
-		return fmt.Errorf("invalid song index")
+func removeSong(path string, songs []PlaylistSong, index int) error {
+	if index < 0 || index >= len(songs) {
+		return fmt.Errorf("song index out of range")
 	}
-	song := songs[srcIndex]
+	return writePlaylist(path, append(songs[:index], songs[index+1:]...))
+}
 
-	if err := m.AddSongToPlaylist(destPlaylist, song); err != nil {
-		return err
-	}
-	return m.RemoveSongFromPlaylist(srcPlaylist, srcIndex)
+// MoveSong adds the track to the destination before removing the source.
+func (m *PlaylistManager) MoveSong(srcPlaylist string, srcIndex int, destPlaylist string) error {
+	return m.edit(func() error {
+		if m.playlistPath(srcPlaylist) == m.playlistPath(destPlaylist) {
+			return fmt.Errorf("choose a different destination playlist")
+		}
+		path, songs, err := m.readPlaylist(srcPlaylist)
+		if err != nil {
+			return err
+		}
+		if srcIndex < 0 || srcIndex >= len(songs) {
+			return fmt.Errorf("song index out of range")
+		}
+		song := songs[srcIndex]
+		if err := m.addSongLocked(destPlaylist, song); err != nil {
+			return err
+		}
+		return removeSong(path, songs, srcIndex)
+	})
 }
 
 // ExportToM3U exports a playlist to an M3U file.
