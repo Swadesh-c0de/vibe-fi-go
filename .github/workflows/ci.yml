@@ -30,7 +30,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install --formula mpv pkgconf
-          echo "PKG_CONFIG_PATH=$(brew --prefix mpv)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$(sh scripts/macos-pkg-config-path.sh)" pkg-config --cflags --libs mpv
       - name: Test on Linux with D-Bus
         if: runner.os == 'Linux'
         run: dbus-run-session -- env VIBE_TEST_DBUS=1 make test

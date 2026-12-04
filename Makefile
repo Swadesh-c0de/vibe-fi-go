@@ -6,6 +6,10 @@ GO_LDFLAGS ?=
 # Ubuntu's mpv.pc can emit this exact flag, which older Go releases reject.
 export CGO_CFLAGS_ALLOW ?= ^-fno-strict-overflow$$
 
+ifeq ($(shell uname -s),Darwin)
+export PKG_CONFIG_PATH := $(shell sh scripts/macos-pkg-config-path.sh)
+endif
+
 .PHONY: all build clean run test vet install uninstall
 
 all: build

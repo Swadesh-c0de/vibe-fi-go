@@ -196,13 +196,9 @@ if [ -z "$CANDIDATE" ]; then
     fi
 
     # On macOS, export Homebrew pkg-config paths
-    if [ "$OS" = "darwin" ]; then
-        if [ -d "/opt/homebrew/lib/pkgconfig" ]; then
-            export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        fi
-        if [ -d "/usr/local/lib/pkgconfig" ]; then
-            export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-        fi
+    if [ "$OS" = "darwin" ] && [ -f scripts/macos-pkg-config-path.sh ]; then
+        PKG_CONFIG_PATH="$(sh scripts/macos-pkg-config-path.sh)"
+        export PKG_CONFIG_PATH
     fi
 
     mkdir -p build

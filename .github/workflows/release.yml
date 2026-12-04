@@ -54,13 +54,8 @@ jobs:
       - name: Install dependencies (macOS)
         if: matrix.target.os == 'darwin'
         run: |
-          brew install mpv pkg-config
-          if [ -d "/opt/homebrew/lib/pkgconfig" ]; then
-            echo "PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          fi
-          if [ -d "/usr/local/lib/pkgconfig" ]; then
-            echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          fi
+          brew install --formula mpv pkgconf
+          PKG_CONFIG_PATH="$(sh scripts/macos-pkg-config-path.sh)" pkg-config --cflags --libs mpv
 
       - name: Build and verify binary
         env:
