@@ -9,20 +9,37 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - name: Install audio build dependencies
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y dbus libmpv-dev pkg-config
-      - name: Test
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install --formula mpv pkgconf
+          echo "PKG_CONFIG_PATH=$(brew --prefix mpv)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+      - name: Test on Linux with D-Bus
+        if: runner.os == 'Linux'
         run: dbus-run-session -- env VIBE_TEST_DBUS=1 make test
+      - name: Test on macOS
+        if: runner.os == 'macOS'
+        run: make test
       - name: Vet
         run: make vet
-      - name: Build
-        run: make build
+      - name: Build and verify binary
+        run: |
+          make build
+          ./build/vibe --version
