@@ -27,7 +27,7 @@ To build Vibe-Fi from source, you need **Go 1.22+**, **pkg-config**, and **libmp
   brew install mpv pkg-config yt-dlp
   ```
 
-> **Note on CGO:** Because Vibe-Fi binds directly to `libmpv`, `CGO_ENABLED=1` is required. Ensure your C compiler (`gcc` or `clang`) and `pkg-config` can locate `mpv.pc`. On macOS, Homebrew paths are exported automatically by the Makefile.
+> **Note on CGO:** Vibe-Fi requires `CGO_ENABLED=1`, a C compiler, and an `mpv.pc` visible to `pkg-config`. If an Ubuntu package emits `-fno-strict-overflow`, the Makefile and source installer allow that exact flag. For direct `go` commands, set `CGO_CFLAGS_ALLOW='^-fno-strict-overflow$'` when needed.
 
 ---
 
@@ -51,7 +51,7 @@ make run
 
 # Run code verification
 make test
-go vet ./...
+make vet
 
 # Clean build artifacts
 make clean
@@ -118,7 +118,7 @@ internal/
 2. **Verify Before Pushing**:
    ```bash
    make test
-   go vet ./...
+   make vet
    make build
    ```
    Ensure the code compiles without warnings or errors.

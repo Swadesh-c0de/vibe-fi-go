@@ -206,7 +206,8 @@ if [ -z "$CANDIDATE" ]; then
     fi
 
     mkdir -p build
-    if go build -ldflags="-s -w" -o build/vibe ./cmd/vibe; then
+    if CGO_CFLAGS_ALLOW="${CGO_CFLAGS_ALLOW:-^-fno-strict-overflow$}" \
+        go build -ldflags="-s -w" -o build/vibe ./cmd/vibe; then
         CANDIDATE="build/vibe"
     else
         echo -e "${RED}Build from source failed.${NC}"

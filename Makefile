@@ -1,20 +1,27 @@
 BINARY_NAME=vibe
 BUILD_DIR=build
 INSTALL_DIR=$(HOME)/.local/bin
+GO_LDFLAGS ?=
 
-.PHONY: all build clean run test install uninstall
+# Ubuntu's mpv.pc can emit this exact flag, which older Go releases reject.
+export CGO_CFLAGS_ALLOW ?= ^-fno-strict-overflow$$
+
+.PHONY: all build clean run test vet install uninstall
 
 all: build
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	go build -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/vibe
+	go build -ldflags "$(GO_LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/vibe
 
 run: build
 	./$(BUILD_DIR)/$(BINARY_NAME)
 
 test:
 	go test -v ./...
+
+vet:
+	go vet ./...
 
 install: build
 	@mkdir -p $(INSTALL_DIR)
