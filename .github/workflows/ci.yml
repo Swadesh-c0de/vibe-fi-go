@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-15, macos-15-intel]
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -43,3 +43,32 @@ jobs:
         run: |
           make build
           ./build/vibe --version
+      - name: Test Linux ARM64 playback inside Debian under PRoot
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        env:
+          CGO_CFLAGS_ALLOW: '^-fno-strict-overflow$'
+        run: |
+          set -o pipefail
+          test "$(go env GOHOSTARCH)" = arm64
+          test "$(go env GOARCH)" = arm64
+          sudo apt-get install -y proot
+          go test -c -o build/player.test ./internal/player
+
+          rootfs="$(mktemp -d)"
+          container=""
+          cleanup() {
+            if [ -n "$container" ]; then
+              docker rm -f "$container" >/dev/null || true
+            fi
+            rm -rf "$rootfs"
+          }
+          trap cleanup EXIT
+          container="$(docker create --platform linux/arm64 debian:trixie-slim \
+            sh -ec 'apt-get update && apt-get install -y --no-install-recommends libmpv2')"
+          docker start -a "$container"
+          docker export "$container" | tar -xf - -C "$rootfs"
+          cp build/vibe build/player.test "$rootfs/tmp/"
+          proot -r "$rootfs" -b /dev -b /proc -w /tmp /bin/sh -ec '
+            /tmp/vibe --version
+            /tmp/player.test -test.v -test.run "^TestMPVLoadAtUsesFileStartPosition$"
+          '

@@ -117,6 +117,38 @@ vibe
 To upgrade an installation made with the installer, rerun the same installation command.
 Prebuilt binaries are available on the [GitHub Releases page](https://github.com/Swadesh-c0de/vibe-fi-go/releases).
 
+#### Linux on ARM64
+
+Use the `linux-arm64` build on devices running 64-bit Linux on ARM, including Snapdragon laptops running Linux and ARM64 boards. Run `uname -m` on the device to check for `aarch64`, and install the distribution's `libmpv` runtime as shown above.
+
+#### Android through Termux
+
+On a 64-bit Android device, run Vibe-Fi in a Debian ARM64 userspace with [Termux PRoot-Distro](https://github.com/termux/proot-distro). The Linux binary depends on glibc and libmpv, so install and run it inside Debian.
+
+In Termux, create the Debian environment and expose PulseAudio through a Unix socket in Termux's private temporary directory.
+
+```bash
+pkg install proot-distro pulseaudio
+proot-distro install debian:trixie --name vibe-debian
+pulseaudio --start --exit-idle-time=-1
+pactl load-module module-native-protocol-unix "socket=$PREFIX/tmp/vibe-fi-pulse" auth-anonymous=1
+proot-distro login vibe-debian --shared-tmp
+```
+
+Then build and run Vibe-Fi in the Debian shell.
+
+```bash
+apt update
+apt install -y ca-certificates git golang-go build-essential pkgconf libmpv-dev
+git clone https://github.com/Swadesh-c0de/vibe-fi-go.git
+cd vibe-fi-go
+make install
+export PULSE_SERVER=unix:/tmp/vibe-fi-pulse
+"$HOME/.local/bin/vibe"
+```
+
+CI checks Linux ARM64 playback in both Ubuntu and Debian under PRoot with a silent output. Phone audio output is a separate device check.
+
 ---
 
 ### Controls
