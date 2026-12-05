@@ -51,24 +51,35 @@ jobs:
           set -o pipefail
           test "$(go env GOHOSTARCH)" = arm64
           test "$(go env GOARCH)" = arm64
-          sudo apt-get install -y proot
           go test -c -o build/player.test ./internal/player
 
-          rootfs="$(mktemp -d)"
+          workdir="$(mktemp -d)"
+          rootfs="$workdir/rootfs"
+          mkdir "$rootfs"
           container=""
           cleanup() {
             if [ -n "$container" ]; then
               docker rm -f "$container" >/dev/null || true
             fi
-            rm -rf "$rootfs"
+            rm -rf "$workdir"
           }
           trap cleanup EXIT
+
+          # PRoot 5.1.0 from Ubuntu 24.04 crashes launching this ARM64 guest.
+          sudo apt-get install -y --no-install-recommends libtalloc-dev
+          git clone --depth 1 --branch v5.5.0 https://github.com/proot-me/proot.git "$workdir/proot"
+          test "$(git -C "$workdir/proot" rev-parse HEAD)" = 25dc6a3134891f98a79f57ce1c2c1b23ff15cad1
+          git -C "$workdir/proot" submodule update --init --depth 1
+          make -C "$workdir/proot/src" -j2 WITHOUT_PYTHON=1 proot
+          proot="$workdir/proot/src/proot"
+          "$proot" --version
+
           container="$(docker create --platform linux/arm64 debian:trixie-slim \
-            sh -ec 'apt-get update && apt-get install -y --no-install-recommends libmpv2')"
+            sh -ec 'apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install --no-install-recommends libmpv2')"
           docker start -a "$container"
           docker export "$container" | tar -xf - -C "$rootfs"
           cp build/vibe build/player.test "$rootfs/tmp/"
-          proot -r "$rootfs" -b /dev -b /proc -w /tmp /bin/sh -ec '
-            /tmp/vibe --version
-            /tmp/player.test -test.v -test.run "^TestMPVLoadAtUsesFileStartPosition$"
-          '
+          "$proot" -r "$rootfs" -b /dev -b /proc -w /tmp /bin/true
+          "$proot" -r "$rootfs" -b /dev -b /proc -w /tmp /tmp/vibe --version
+          "$proot" -r "$rootfs" -b /dev -b /proc -w /tmp /tmp/player.test \
+            -test.v -test.run '^TestMPVLoadAtUsesFileStartPosition$'
