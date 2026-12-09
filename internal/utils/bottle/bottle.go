@@ -14,6 +14,9 @@ import (
 	"vibe-fi/internal/utils/atomicfile"
 )
 
+// PreferredAudioFormat defines the shared yt-dlp audio format selector.
+const PreferredAudioFormat = "251/140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+
 // FindExecutable searches for an executable in bottle/bin first, then in PATH.
 func FindExecutable(name string) string {
 	candidates := []string{name}

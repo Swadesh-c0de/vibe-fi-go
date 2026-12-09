@@ -170,6 +170,32 @@ func Truncate(s string, maxW int, tail string) string {
 	return ansi.Truncate(s, maxW, tail)
 }
 
+var diagnosticURLRegex = regexp.MustCompile(`(?i)https?://[^\s<>]+`)
+
+// SanitizeDiagnostic strips ANSI sequences, redacts HTTP(S) URLs, normalizes whitespace, and truncates text.
+func SanitizeDiagnostic(text string, maxWidth int) string {
+	clean := strings.TrimSpace(ansi.Strip(text))
+	if clean == "" {
+		return ""
+	}
+	clean = diagnosticURLRegex.ReplaceAllString(clean, "<url>")
+	clean = strings.Join(strings.Fields(SanitizeText(clean)), " ")
+	if maxWidth > 0 && Width(clean) > maxWidth {
+		return ansi.Truncate(clean, maxWidth, "...")
+	}
+	return clean
+}
+
+// ExtractYtdlpError parses a yt-dlp "ERROR:" line after stripping ANSI codes.
+func ExtractYtdlpError(line string, maxWidth int) (string, bool) {
+	stripped := strings.TrimSpace(ansi.Strip(line))
+	message, ok := strings.CutPrefix(stripped, "ERROR:")
+	if !ok {
+		return "", false
+	}
+	return SanitizeDiagnostic(message, maxWidth), true
+}
+
 // TrimLastRune removes the final UTF-8 code point.
 func TrimLastRune(text string) string {
 	_, size := utf8.DecodeLastRuneInString(text)

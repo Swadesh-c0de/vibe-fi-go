@@ -9,13 +9,11 @@ import (
 	"io"
 	"net/url"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/charmbracelet/x/ansi"
 	"vibe-fi/internal/utils/bottle"
 	"vibe-fi/internal/utils/stringutil"
 )
@@ -120,7 +118,7 @@ func ResolveStreamInfo(ctx context.Context, source string) (StreamInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, err := runYtdlp(ctx, program, "--no-playlist",
-		"-f", "251/140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best", "--", source)
+		"-f", bottle.PreferredAudioFormat, "--", source)
 	if err != nil {
 		return StreamInfo{}, err
 	}
@@ -135,7 +133,7 @@ func ResolveStreamInfo(ctx context.Context, source string) (StreamInfo, error) {
 }
 
 func runYtdlp(ctx context.Context, program string, args ...string) ([]byte, error) {
-	options := []string{"--dump-json", "--skip-download", "--no-warnings", "--extractor-args", "youtube:player_client=android,web"}
+	options := []string{"--dump-json", "--skip-download", "--no-warnings"}
 	commandArgs := append(options, args...)
 	out, err := exec.CommandContext(ctx, program, commandArgs...).Output()
 	if isTransientYtdlpError(err) && ctx.Err() == nil {
@@ -174,19 +172,14 @@ func isTransientYtdlpError(err error) bool {
 	return false
 }
 
-var diagnosticURL = regexp.MustCompile(`(?i)https?://[^\s<>]+`)
-
 func ytdlpErrorMessage(err error) string {
 	var exitError *exec.ExitError
 	if !errors.As(err, &exitError) {
 		return ""
 	}
 	for _, line := range strings.Split(string(exitError.Stderr), "\n") {
-		line = strings.TrimSpace(ansi.Strip(line))
-		if message, ok := strings.CutPrefix(line, "ERROR:"); ok {
-			message = diagnosticURL.ReplaceAllString(message, "<url>")
-			message = strings.Join(strings.Fields(stringutil.SanitizeText(message)), " ")
-			return ansi.Truncate(message, 240, "...")
+		if message, ok := stringutil.ExtractYtdlpError(line, 240); ok && message != "" {
+			return message
 		}
 	}
 	return ""

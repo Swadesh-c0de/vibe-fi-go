@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"vibe-fi/internal/utils/bottle"
 )
 
 func TestStreamCacheGetSet(t *testing.T) {
@@ -104,11 +105,14 @@ func TestPrefetchBacksOffAfterFailure(t *testing.T) {
 func TestYtdlpJSONPreservesPipesAndSourceURL(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("VIBE_BOTTLE_DIR", root)
+	argsFile := filepath.Join(root, "ytdlp.args")
+	t.Setenv("VIBE_TEST_YTDLP_ARGS", argsFile)
 	binDir := filepath.Join(root, "bin")
 	if err := os.Mkdir(binDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(binDir, "yt-dlp"), []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$VIBE_TEST_YTDLP_ARGS"
 printf '%s\n' '{"title":"Artist - Song | Official Audio","uploader":"Artist - Topic","duration":180,"url":"https://media.example.org/stream","webpage_url":"https://www.youtube.com/watch?v=example"}'
 `), 0700); err != nil {
 		t.Fatal(err)
@@ -124,6 +128,17 @@ printf '%s\n' '{"title":"Artist - Song | Official Audio","uploader":"Artist - To
 	stream, err := ResolveStreamInfo(ctx, hits[0].URL)
 	if err != nil || stream.StreamURL != "https://media.example.org/stream" || stream.Title != hits[0].Title {
 		t.Fatalf("ResolveStreamInfo = %+v, %v", stream, err)
+	}
+	argsData, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsText := string(argsData)
+	if strings.Contains(argsText, "--extractor-args") || strings.Contains(argsText, "player_client=") {
+		t.Fatalf("unexpected forced YouTube client args in %q", argsText)
+	}
+	if !strings.Contains(argsText, "-f "+bottle.PreferredAudioFormat) {
+		t.Fatalf("expected audio format selector %q in %q", bottle.PreferredAudioFormat, argsText)
 	}
 }
 
@@ -170,5 +185,24 @@ exit 1
 	count, err := os.ReadFile(attempts)
 	if err != nil || string(count) != "run\n" {
 		t.Fatalf("permanent request was retried: %q, %v", count, err)
+	}
+}
+
+func TestLiveSearchAndResolveStream(t *testing.T) {
+	if os.Getenv("VIBE_LIVE_TESTS") != "1" {
+		t.Skip("set VIBE_LIVE_TESTS=1 to exercise live YouTube extraction")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	info, err := ResolveStreamInfo(ctx, "https://www.youtube.com/watch?v=qmIo0F2uOGU")
+	if err != nil {
+		t.Fatalf("ResolveStreamInfo failed: %v", err)
+	}
+	if info.StreamURL == "" || info.Duration <= 0 {
+		t.Fatalf("incomplete stream info: %+v", info)
+	}
+	hits, err := SearchYouTube(ctx, "Tame Impala Loser", 3)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("SearchYouTube = %+v, %v", hits, err)
 	}
 }

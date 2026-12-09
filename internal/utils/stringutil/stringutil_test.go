@@ -88,3 +88,23 @@ func TestDevanagariWidth(t *testing.T) {
 		t.Errorf("PadCenter width = %d, expected 25", Width(centered))
 	}
 }
+
+func TestSanitizeDiagnosticAndExtractYtdlpError(t *testing.T) {
+	raw := "\x1b[31mERROR:\x1b[0m  Video unavailable at https://example.org/watch?v=1&token=secret\n\tplease retry "
+	msg, ok := ExtractYtdlpError(raw, 240)
+	if !ok {
+		t.Fatal("expected ERROR line to be extracted")
+	}
+	if msg != "Video unavailable at <url> please retry" {
+		t.Fatalf("ExtractYtdlpError = %q", msg)
+	}
+
+	if _, ok := ExtractYtdlpError("WARNING: minor issue", 240); ok {
+		t.Fatal("did not expect WARNING line to match ERROR prefix")
+	}
+
+	truncated := SanitizeDiagnostic("abcdefghij", 6)
+	if truncated != "abc..." {
+		t.Fatalf("SanitizeDiagnostic truncated = %q, want %q", truncated, "abc...")
+	}
+}

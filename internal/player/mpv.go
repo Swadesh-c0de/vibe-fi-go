@@ -111,16 +111,34 @@ static inline const char* get_mpv_end_file_error(mpv_event* ev) {
     mpv_event_end_file* eef = (mpv_event_end_file*)ev->data;
     return mpv_error_string(eef->error);
 }
+
+typedef struct {
+    const char* prefix;
+    const char* text;
+    int log_level;
+} c_log_msg_t;
+
+static inline c_log_msg_t get_mpv_log_message(mpv_event* ev) {
+    c_log_msg_t res = {NULL, NULL, 0};
+    if (!ev || !ev->data) return res;
+    mpv_event_log_message* msg = (mpv_event_log_message*)ev->data;
+    res.prefix = msg->prefix;
+    res.text = msg->text;
+    res.log_level = (int)msg->log_level;
+    return res;
+}
 */
 import "C"
 
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 	"vibe-fi/internal/utils/bottle"
 	"vibe-fi/internal/utils/mem"
+	"vibe-fi/internal/utils/stringutil"
 )
 
 var (
@@ -140,6 +158,8 @@ type MPVPlayer struct {
 	playbackError bool
 	loadingActive bool
 	lastError     string
+	ytdlError     string
+	streamError   string
 }
 
 // NewMPVPlayer creates and configures a new libmpv instance.
@@ -165,7 +185,7 @@ func NewMPVPlayer() (*MPVPlayer, error) {
 	p.setOption("embeddedfonts", "no")
 	p.setOption("audio-display", "no")
 	p.setOption("ytdl", "yes")
-	p.setOption("ytdl-format", "251/140/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best")
+	p.setOption("ytdl-format", bottle.PreferredAudioFormat)
 
 	p.setOption("video", "no")
 	p.setOption("osc", "no")
@@ -188,8 +208,7 @@ func NewMPVPlayer() (*MPVPlayer, error) {
 	p.setOption("demuxer-max-back-bytes", "128KiB")
 	p.setOption("demuxer-readahead-secs", "5")
 
-	// Locate yt-dlp & configure anti-bot extractor options
-	p.setOption("ytdl-raw-options", "extractor-args=youtube:player_client=android")
+	// Locate yt-dlp without pinning player_client so yt-dlp can use its working fallback clients.
 	ytdlPath := bottle.FindExecutable("yt-dlp")
 	if ytdlPath == "" {
 		ytdlPath = bottle.YtdlpPath()
@@ -203,6 +222,10 @@ func NewMPVPlayer() (*MPVPlayer, error) {
 		C.mpv_terminate_destroy(mpv)
 		return nil, fmt.Errorf("failed to initialize mpv: %s", C.GoString(C.mpv_error_string(status)))
 	}
+
+	cErrLevel := C.CString("error")
+	defer C.free(unsafe.Pointer(cErrLevel))
+	C.mpv_request_log_messages(mpv, cErrLevel)
 
 	mem.TrimMemory()
 
@@ -239,6 +262,8 @@ func (p *MPVPlayer) LoadAt(path string, mode string, position float64) error {
 	p.playbackError = false
 	p.loadingActive = true
 	p.lastError = ""
+	p.ytdlError = ""
+	p.streamError = ""
 
 	cPath := C.CString(path)
 	cMode := C.CString(mode)
@@ -311,6 +336,8 @@ func (p *MPVPlayer) Stop() error {
 	p.trackFinished = false
 	p.playbackError = false
 	p.loadingActive = false
+	p.ytdlError = ""
+	p.streamError = ""
 	if p.mpv == nil {
 		return nil
 	}
@@ -535,6 +562,19 @@ func (p *MPVPlayer) PollEvents() []PlayerEvent {
 	}
 
 	var events []PlayerEvent
+	pendingErrIdx := -1
+	pendingRawErr := ""
+	resolvePendingErr := func() {
+		if pendingErrIdx < 0 {
+			return
+		}
+		resolved := p.resolveEndFileError(pendingRawErr)
+		p.lastError = resolved
+		events[pendingErrIdx].Error = resolved
+		pendingErrIdx = -1
+		pendingRawErr = ""
+	}
+
 	for {
 		if p.mpv == nil {
 			break
@@ -545,15 +585,26 @@ func (p *MPVPlayer) PollEvents() []PlayerEvent {
 		}
 
 		switch ev.event_id {
+		case C.MPV_EVENT_LOG_MESSAGE:
+			logMsg := C.get_mpv_log_message(ev)
+			if logMsg.log_level <= C.MPV_LOG_LEVEL_ERROR && logMsg.prefix != nil && logMsg.text != nil {
+				p.recordLogError(C.GoString(logMsg.prefix), C.GoString(logMsg.text))
+			}
+
 		case C.MPV_EVENT_START_FILE:
+			resolvePendingErr()
 			p.loadingActive = true
 			p.trackFinished = false
 			p.playbackError = false
 			p.lastError = ""
+			p.ytdlError = ""
+			p.streamError = ""
 			events = append(events, PlayerEvent{Type: EventStartFile})
 
 		case C.MPV_EVENT_FILE_LOADED:
 			p.loadingActive = false
+			p.ytdlError = ""
+			p.streamError = ""
 			events = append(events, PlayerEvent{Type: EventFileLoaded})
 
 		case C.MPV_EVENT_END_FILE:
@@ -569,12 +620,15 @@ func (p *MPVPlayer) PollEvents() []PlayerEvent {
 			case C.MPV_END_FILE_REASON_ERROR:
 				p.playbackError = true
 				p.lastError = errStr
+				pendingErrIdx = len(events)
+				pendingRawErr = errStr
 				events = append(events, PlayerEvent{Type: EventEndFileError, Error: errStr})
 			case C.MPV_END_FILE_REASON_STOP:
 				events = append(events, PlayerEvent{Type: EventEndFileStop})
 			}
 		}
 	}
+	resolvePendingErr()
 
 	return events
 }
@@ -624,6 +678,54 @@ func (p *MPVPlayer) ClearPlaybackFlags() {
 	p.playbackError = false
 	p.loadingActive = false
 	p.lastError = ""
+	p.ytdlError = ""
+	p.streamError = ""
+}
+
+func (p *MPVPlayer) recordLogError(prefix, text string) {
+	if prefix == "" || prefix == "overflow" {
+		return
+	}
+	if prefix == "ytdl_hook" {
+		if msg, ok := stringutil.ExtractYtdlpError(text, 240); ok {
+			if msg != "" {
+				p.ytdlError = "yt-dlp: " + msg
+			}
+			return
+		}
+		clean := stringutil.SanitizeDiagnostic(text, 240)
+		if clean == "" {
+			return
+		}
+		if strings.HasPrefix(clean, "youtube-dl failed:") {
+			if clean != "youtube-dl failed: unexpected error occurred" || p.ytdlError == "" {
+				p.ytdlError = clean
+			}
+			return
+		}
+		if p.ytdlError == "" {
+			p.ytdlError = "ytdl_hook: " + clean
+		}
+		return
+	}
+
+	if prefix == "curl" || prefix == "stream" {
+		if p.ytdlError == "" && p.streamError == "" {
+			if clean := stringutil.SanitizeDiagnostic(text, 240); clean != "" {
+				p.streamError = clean
+			}
+		}
+	}
+}
+
+func (p *MPVPlayer) resolveEndFileError(errStr string) string {
+	if p.ytdlError != "" {
+		return p.ytdlError
+	}
+	if p.streamError != "" && (errStr == "" || errStr == "loading failed" || errStr == "unrecognized file format") {
+		return p.streamError
+	}
+	return errStr
 }
 
 func (p *MPVPlayer) Close() error {
